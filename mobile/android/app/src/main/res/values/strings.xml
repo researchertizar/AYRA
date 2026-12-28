@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AIRA</string>
+    <string name="accessibility_service_label">AIRA Screen Control</string>
+    <string name="accessibility_service_description">Lets AIRA tap buttons, scroll, type, and take on-demand screenshots in memory only when you explicitly ask.</string>
+    <string name="wake_notification_channel">AIRA Wake Standby</string>
+    <string name="wake_notification_title">AIRA standby active</string>
+    <string name="wake_notification_text">Say \"Hey AIRA\" or tap to speak</string>
+</resources>

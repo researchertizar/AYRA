@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aira-assistant"
+version = "0.1.0"
+description = "Local-first Windows desktop assistant"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+  "PySide6-Essentials==6.12.1",
+  "PyMuPDF==1.28.2",
+  "python-docx==1.2.0",
+]
+
+[project.optional-dependencies]
+voice = ["numpy==2.5.5", "sounddevice==0.5.6", "faster-whisper==1.2.1", "piper-tts==1.9.1"]
+wake = ["openwakeword==0.6.0", "onnxruntime==1.32.0"]
+secrets = ["keyring==25.7.0"]
+dev = ["ruff==0.17.7", "pytest==9.2.0", "pyinstaller==6.17.0"]
+
+[tool.setuptools]
+py-modules = ["main"]
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["aira*"]
+
+[tool.setuptools.package-data]
+aira = ["assets/*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+cache_dir = ".aira-test/pytest-cache"
+addopts = "--basetemp=.aira-test/pytest-tmp"

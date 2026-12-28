@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#132242"/>
+      <stop offset="55%" stop-color="#0b1328"/>
+      <stop offset="100%" stop-color="#070c1a"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="38%" r="54%">
+      <stop offset="0%" stop-color="#4f73ff" stop-opacity="0.42"/>
+      <stop offset="55%" stop-color="#2dd4bf" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#070c1a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ring" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#5eead4"/>
+      <stop offset="50%" stop-color="#5b7cfa"/>
+      <stop offset="100%" stop-color="#818cf8"/>
+    </linearGradient>
+    <linearGradient id="apex" x1="25%" y1="15%" x2="75%" y2="90%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#dbeafe"/>
+    </linearGradient>
+  </defs>
+  <!-- macOS-style rounded squircle base -->
+  <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#bg)"/>
+  <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#glow)"/>
+  <rect x="28" y="28" width="456" height="456" rx="108" fill="none" stroke="#2d4470" stroke-width="4" opacity="0.85"/>
+
+  <!-- Outer acoustic halo -->
+  <circle cx="256" cy="256" r="154" fill="none" stroke="url(#ring)" stroke-width="14" opacity="0.92"/>
+  <circle cx="256" cy="256" r="126" fill="none" stroke="#5eead4" stroke-width="3" stroke-dasharray="10 14" opacity="0.45"/>
+
+  <!-- Stylized geometric "A" monogram -->
+  <path d="M256 134 L344 352 L302 352 L281 296 L231 296 L210 352 L168 352 Z M256 198 L242 262 L270 262 Z" fill="url(#apex)"/>
+
+  <!-- Luminous teal neural core dot -->
+  <circle cx="256" cy="316" r="17" fill="#5eead4"/>
+  <circle cx="256" cy="316" r="8" fill="#ecfeff"/>
+</svg>
