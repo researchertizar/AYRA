@@ -40,11 +40,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
-import androidx.compose.material.icons.filled.Chat
-import androidx.compose.material.icons.filled.Memory
-import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -145,19 +145,19 @@ private fun AiraApp(orchestrator: AiraOrchestrator, speech: SpeechEngine) {
                 NavigationBarItem(
                     selected = tab == 0,
                     onClick = { tab = 0 },
-                    icon = { Icon(Icons.Filled.Chat, contentDescription = "Chat") },
+                    icon = { Icon(Icons.Filled.Home, contentDescription = "Chat") },
                     label = { Text("AIRA") }
                 )
                 NavigationBarItem(
                     selected = tab == 1,
                     onClick = { tab = 1 },
-                    icon = { Icon(Icons.Filled.Memory, contentDescription = "Models") },
+                    icon = { Icon(Icons.Filled.Star, contentDescription = "Models") },
                     label = { Text("Models") }
                 )
                 NavigationBarItem(
                     selected = tab == 2,
                     onClick = { tab = 2 },
-                    icon = { Icon(Icons.Filled.Security, contentDescription = "Permissions") },
+                    icon = { Icon(Icons.Filled.Lock, contentDescription = "Permissions") },
                     label = { Text("Privacy") }
                 )
                 NavigationBarItem(
@@ -329,7 +329,7 @@ private fun ChatScreen(orchestrator: AiraOrchestrator, speech: SpeechEngine) {
                     }
                 }
             ) {
-                Icon(Icons.Filled.Mic, contentDescription = "Voice", tint = CyanGlow)
+                Icon(Icons.Filled.PlayArrow, contentDescription = "Voice", tint = CyanGlow)
             }
             IconButton(
                 onClick = {
