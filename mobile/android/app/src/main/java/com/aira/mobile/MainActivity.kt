@@ -37,9 +37,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
@@ -51,6 +53,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -61,7 +64,10 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -79,21 +85,32 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.aira.mobile.actions.AiraAccessibilityService
 import com.aira.mobile.actions.AiraPermission
 import com.aira.mobile.brain.ModelCatalog
+import com.aira.mobile.hud.OverlayHudService
 import com.aira.mobile.memory.ChatEntry
 import com.aira.mobile.voice.SpeechEngine
 import com.aira.mobile.voice.WakeWordService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import kotlin.math.roundToInt
 
 private val BgDeep = Color(0xFF060A12)
 private val SurfaceCard = Color(0xFF0C1524)
 private val CyanGlow = Color(0xFF22D3EE)
 private val CyanSoft = Color(0xFF67E8F9)
+private val GreenOk = Color(0xFF34D399)
+private val AmberWarn = Color(0xFFFBBF24)
 private val TextMain = Color(0xFFF1F5F9)
 private val TextMuted = Color(0xFF94A3B8)
 
@@ -215,56 +232,104 @@ private fun JarvisOrb(listening: Boolean, modifier: Modifier = Modifier) {
 }
 
 @Composable
+private fun StatusChip(active: Boolean, activeText: String = "ACTIVE", inactiveText: String = "OFF") {
+    val color = if (active) GreenOk else AmberWarn
+    Box(
+        modifier = Modifier
+            .background(color.copy(alpha = 0.14f), RoundedCornerShape(99.dp))
+            .border(1.dp, color.copy(alpha = 0.5f), RoundedCornerShape(99.dp))
+            .padding(horizontal = 8.dp, vertical = 3.dp)
+    ) {
+        Text(
+            if (active) activeText else inactiveText,
+            color = color,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+    }
+}
+
+@Composable
 private fun ChatScreen(orchestrator: AiraOrchestrator, speech: SpeechEngine) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val listState = rememberLazyListState()
     val messages = remember {
         mutableStateListOf<ChatEntry>().apply { addAll(orchestrator.database.recentMessages(40)) }
     }
     var input by remember { mutableStateOf("") }
-    var status by remember { mutableStateOf("Local-first · Ready") }
+    var status by remember { mutableStateOf("Local-first · Ready (silent standby)") }
     var listening by remember { mutableStateOf(false) }
 
-    val micPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) {
-            listening = true
-            status = "Listening…"
-            speech.listenOnce(
-                onResult = { heard ->
-                    listening = false
-                    status = "Thinking…"
-                    scope.launch {
-                        val reply = orchestrator.handlePrompt(heard)
-                        messages.clear()
-                        messages.addAll(orchestrator.database.recentMessages(40))
-                        status = "Local-first · Ready"
-                        speech.speak(reply)
-                    }
-                },
-                onError = { err ->
-                    listening = false
-                    status = err
-                }
-            )
-        } else {
-            status = "Microphone permission required for voice."
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.lastIndex)
         }
+    }
+
+    fun startVoice() {
+        listening = true
+        status = "Listening…"
+        speech.listenOnce(
+            onResult = { heard ->
+                listening = false
+                status = "Thinking…"
+                scope.launch {
+                    val reply = orchestrator.handlePrompt(heard)
+                    messages.clear()
+                    messages.addAll(orchestrator.database.recentMessages(40))
+                    status = "Local-first · Ready"
+                    speech.speak(reply)
+                }
+            },
+            onError = { err ->
+                listening = false
+                status = err
+            }
+        )
+    }
+
+    val micPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) startVoice() else status = "Microphone permission required for voice."
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            JarvisOrb(listening = listening, modifier = Modifier.size(56.dp))
+            JarvisOrb(listening = listening, modifier = Modifier.size(54.dp))
             Spacer(modifier = Modifier.width(10.dp))
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text("AIRA", color = CyanSoft, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                 Text(status, color = TextMuted, fontSize = 12.sp)
+            }
+            OutlinedButton(
+                onClick = {
+                    if (Settings.canDrawOverlays(context)) {
+                        context.startService(Intent(context, OverlayHudService::class.java))
+                    } else {
+                        status = "Enable 'Display Over Other Apps' in Realme tab first."
+                    }
+                }
+            ) {
+                Text("HUD", fontSize = 12.sp)
             }
         }
         Spacer(modifier = Modifier.height(10.dp))
         LazyColumn(
+            state = listState,
             modifier = Modifier.weight(1f).fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            if (messages.isEmpty()) {
+                item {
+                    Card(colors = CardDefaults.cardColors(containerColor = SurfaceCard), modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(14.dp)) {
+                            Text("Try saying or typing:", color = CyanSoft, fontWeight = FontWeight.SemiBold)
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text("• \"Turn on flashlight\"\n• \"Open YouTube\"\n• \"Set alarm for 7:30 am\"\n• \"Check battery\"\n• \"Scroll down\" / \"Go back\"", color = TextMuted, fontSize = 13.sp)
+                        }
+                    }
+                }
+            }
             items(messages, key = { it.id }) { entry ->
                 val isUser = entry.role == "user"
                 Row(
@@ -304,29 +369,7 @@ private fun ChatScreen(orchestrator: AiraOrchestrator, speech: SpeechEngine) {
                         context,
                         Manifest.permission.RECORD_AUDIO
                     ) == PackageManager.PERMISSION_GRANTED
-                    if (hasMic) {
-                        listening = true
-                        status = "Listening…"
-                        speech.listenOnce(
-                            onResult = { heard ->
-                                listening = false
-                                status = "Thinking…"
-                                scope.launch {
-                                    val reply = orchestrator.handlePrompt(heard)
-                                    messages.clear()
-                                    messages.addAll(orchestrator.database.recentMessages(40))
-                                    status = "Local-first · Ready"
-                                    speech.speak(reply)
-                                }
-                            },
-                            onError = { err ->
-                                listening = false
-                                status = err
-                            }
-                        )
-                    } else {
-                        micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                    }
+                    if (hasMic) startVoice() else micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
                 }
             ) {
                 Icon(Icons.Filled.PlayArrow, contentDescription = "Voice", tint = CyanGlow)
@@ -362,6 +405,9 @@ private fun ModelsScreen(orchestrator: AiraOrchestrator) {
     val recommended = remember { ModelCatalog.recommendedModelForRamGb(totalRamGb) }
     var installed by remember { mutableStateOf(orchestrator.installedModels()) }
     var statusMsg by remember { mutableStateOf("Auto-detected ~${totalRamGb} GB RAM · Lazy load + 90s idle unload") }
+    var downloadingId by remember { mutableStateOf<String?>(null) }
+    var downloadProgress by remember { mutableFloatStateOf(0f) }
+    var downloadJob by remember { mutableStateOf<Job?>(null) }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
@@ -374,7 +420,7 @@ private fun ModelsScreen(orchestrator: AiraOrchestrator) {
                     }
                     withContext(Dispatchers.Main) {
                         installed = orchestrator.installedModels()
-                        statusMsg = "Imported ${dest.name} successfully."
+                        statusMsg = "Imported ${dest.name} (${dest.length() / (1024 * 1024)} MB)."
                     }
                 } catch (exc: Throwable) {
                     withContext(Dispatchers.Main) {
@@ -392,18 +438,33 @@ private fun ModelsScreen(orchestrator: AiraOrchestrator) {
         item {
             Text("Local On-Device Models", color = CyanSoft, fontSize = 20.sp, fontWeight = FontWeight.Bold)
             Text(statusMsg, color = TextMuted, fontSize = 12.sp)
+            if (downloadingId != null) {
+                Spacer(modifier = Modifier.height(6.dp))
+                LinearProgressIndicator(progress = { downloadProgress }, modifier = Modifier.fillMaxWidth())
+                Spacer(modifier = Modifier.height(4.dp))
+                OutlinedButton(
+                    onClick = {
+                        downloadJob?.cancel()
+                        downloadingId = null
+                        downloadProgress = 0f
+                        statusMsg = "Download cancelled."
+                    }
+                ) {
+                    Text("Cancel Download")
+                }
+            }
             Spacer(modifier = Modifier.height(6.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = { picker.launch(arrayOf("*/*")) },
                     colors = ButtonDefaults.buttonColors(containerColor = CyanGlow, contentColor = BgDeep)
                 ) {
-                    Text("Import .task Model")
+                    Text("Import .task")
                 }
                 OutlinedButton(
                     onClick = {
                         orchestrator.unloadLlm()
-                        statusMsg = "Unloaded LLM weights from RAM (standby mode)."
+                        statusMsg = "Unloaded LLM weights from RAM."
                     }
                 ) {
                     Text("Free RAM")
@@ -412,31 +473,131 @@ private fun ModelsScreen(orchestrator: AiraOrchestrator) {
         }
         items(ModelCatalog.ALL) { spec ->
             val isRec = spec.id == recommended.id
+            val isThisDownloading = downloadingId == spec.id
             Card(
                 colors = CardDefaults.cardColors(containerColor = SurfaceCard),
                 modifier = Modifier
                     .fillMaxWidth()
                     .border(1.dp, if (isRec) CyanGlow else Color(0xFF1E293B), RoundedCornerShape(12.dp))
             ) {
-                Column(modifier = Modifier.padding(12.dp)) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
                         if (isRec) "${spec.displayName}  ★ RECOMMENDED" else spec.displayName,
                         color = if (isRec) CyanSoft else TextMain,
                         fontWeight = FontWeight.SemiBold
                     )
-                    Text("Min RAM: ${spec.ramMinGb} GB · Size: ~${spec.approxSizeMb} MB · Vision: ${if (spec.supportsVision) "Yes" else "No"}", color = TextMuted, fontSize = 12.sp)
-                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        "Min RAM: ${spec.ramMinGb} GB · ~${spec.approxSizeMb} MB · Vision: ${if (spec.supportsVision) "Yes" else "No"}",
+                        color = TextMuted,
+                        fontSize = 12.sp
+                    )
                     Text(spec.description, color = TextMain, fontSize = 13.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (spec.directDownloadUrl.isNotBlank()) {
+                            Button(
+                                enabled = downloadingId == null,
+                                onClick = {
+                                    downloadingId = spec.id
+                                    downloadProgress = 0f
+                                    statusMsg = "Connecting to download ${spec.displayName}…"
+                                    downloadJob = scope.launch(Dispatchers.IO) {
+                                        val tmp = File(orchestrator.llm.modelsDir(), "${spec.fileName}.tmp")
+                                        val dest = File(orchestrator.llm.modelsDir(), spec.fileName)
+                                        try {
+                                            val conn = (URL(spec.directDownloadUrl).openConnection() as HttpURLConnection).apply {
+                                                instanceFollowRedirects = true
+                                                connectTimeout = 20_000
+                                                readTimeout = 30_000
+                                            }
+                                            val code = conn.responseCode
+                                            if (code !in 200..299) {
+                                                throw RuntimeException("Server returned HTTP $code")
+                                            }
+                                            val total = conn.contentLengthLong
+                                            var done = 0L
+                                            conn.inputStream.use { inp ->
+                                                tmp.outputStream().use { out ->
+                                                    val buf = ByteArray(64 * 1024)
+                                                    while (true) {
+                                                        val n = inp.read(buf)
+                                                        if (n <= 0) break
+                                                        out.write(buf, 0, n)
+                                                        done += n
+                                                        if (total > 0) {
+                                                            val pct = (done.toFloat() / total).coerceIn(0f, 1f)
+                                                            withContext(Dispatchers.Main) {
+                                                                downloadProgress = pct
+                                                                statusMsg = "Downloading ${spec.displayName}: ${done / (1024 * 1024)} / ${total / (1024 * 1024)} MB"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            conn.disconnect()
+                                            if (dest.exists()) dest.delete()
+                                            tmp.renameTo(dest)
+                                            withContext(Dispatchers.Main) {
+                                                installed = orchestrator.installedModels()
+                                                downloadingId = null
+                                                downloadProgress = 1f
+                                                statusMsg = "Downloaded ${dest.name} — ready to use offline!"
+                                            }
+                                        } catch (_: CancellationException) {
+                                            tmp.delete()
+                                        } catch (exc: Throwable) {
+                                            tmp.delete()
+                                            withContext(Dispatchers.Main) {
+                                                downloadingId = null
+                                                statusMsg = "Download failed: ${exc.message}"
+                                            }
+                                        }
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = CyanGlow, contentColor = BgDeep)
+                            ) {
+                                Text(if (isThisDownloading) "Downloading…" else "Download")
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(spec.downloadHintUrl))
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                            }
+                        ) {
+                            Text("Open Page")
+                        }
+                    }
                 }
             }
         }
         item {
             Text("Installed (${installed.size})", color = CyanSoft, fontWeight = FontWeight.SemiBold)
             if (installed.isEmpty()) {
-                Text("None yet. Download a LiteRT .task file and tap 'Import .task Model'.", color = TextMuted, fontSize = 12.sp)
-            } else {
-                installed.forEach { file ->
-                    Text("• ${file.name} (${file.length() / (1024 * 1024)} MB)", color = TextMain, fontSize = 13.sp)
+                Text("None installed yet. Tap Download on Qwen2.5 1.5B (no login) or Open Page + Import .task for Gemma.", color = TextMuted, fontSize = 12.sp)
+            }
+        }
+        items(installed, key = { it.absolutePath }) { file ->
+            Card(colors = CardDefaults.cardColors(containerColor = SurfaceCard), modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(file.name, color = TextMain, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text("${file.length() / (1024 * 1024)} MB", color = TextMuted, fontSize = 11.sp)
+                    }
+                    IconButton(
+                        onClick = {
+                            orchestrator.unloadLlm()
+                            file.delete()
+                            installed = orchestrator.installedModels()
+                            statusMsg = "Deleted ${file.name}."
+                        }
+                    ) {
+                        Icon(Icons.Filled.Delete, contentDescription = "Delete", tint = AmberWarn)
+                    }
                 }
             }
         }
@@ -458,7 +619,7 @@ private fun PermissionsScreen(orchestrator: AiraOrchestrator) {
     ) {
         item {
             Text("Permissions & Privacy", color = CyanSoft, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-            Text("Every capability is explicit and revocable anytime. API keys stay in Android Keystore.", color = TextMuted, fontSize = 12.sp)
+            Text("App-level controls (all revocable). To see live Android OS permissions, check the Realme tab.", color = TextMuted, fontSize = 12.sp)
         }
         items(AiraPermission.entries) { perm ->
             val checkedState = states.getValue(perm)
@@ -506,19 +667,36 @@ private fun PermissionsScreen(orchestrator: AiraOrchestrator) {
 @Composable
 private fun RealmeSetupScreen(orchestrator: AiraOrchestrator) {
     val context = LocalContext.current
-    var wakeOn by remember { mutableStateOf(orchestrator.permissions.wakeWordEnabled) }
-    val pm = remember { context.getSystemService(Context.POWER_SERVICE) as PowerManager }
-    val ignoringBattery = pm.isIgnoringBatteryOptimizations(context.packageName)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var refreshTick by remember { mutableIntStateOf(0) }
 
-    val notifPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) refreshTick++
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val hasMic = remember(refreshTick) {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    }
+    val ignoringBattery = remember(refreshTick) {
+        (context.getSystemService(Context.POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(context.packageName)
+    }
+    val hasOverlay = remember(refreshTick) { Settings.canDrawOverlays(context) }
+    val hasA11y = remember(refreshTick) { AiraAccessibilityService.instance != null }
+    val isDefaultAssistant = remember(refreshTick) {
+        val raw = Settings.Secure.getString(context.contentResolver, "assistant").orEmpty()
+        raw.contains(context.packageName)
+    }
+    var standbyOn by remember(refreshTick) { mutableStateOf(WakeWordService.isRunning) }
+
+    val notifPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { refreshTick++ }
     val micPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
-            ContextCompat.startForegroundService(context, Intent(context, WakeWordService::class.java))
-            wakeOn = true
-            orchestrator.permissions.wakeWordEnabled = true
+        refreshTick++
+        if (granted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 
@@ -527,31 +705,35 @@ private fun RealmeSetupScreen(orchestrator: AiraOrchestrator) {
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item {
-            Text("Realme 13 5G Setup", color = CyanSoft, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-            Text("Realme UI aggressively sleeps background apps. Complete these toggles so 'Hey AIRA' stays responsive with minimal battery.", color = TextMuted, fontSize = 12.sp)
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Realme 13 5G Live Status", color = CyanSoft, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                    Text("Auto-refreshes whenever you return from Settings.", color = TextMuted, fontSize = 12.sp)
+                }
+                OutlinedButton(onClick = { refreshTick++ }) { Text("Refresh") }
+            }
         }
         item {
             Card(colors = CardDefaults.cardColors(containerColor = SurfaceCard), modifier = Modifier.fillMaxWidth()) {
                 Row(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Background Wake Word ('Hey AIRA')", color = TextMain, fontWeight = FontWeight.SemiBold)
-                        Text("Runs a lightweight foreground microphone standby service.", color = TextMuted, fontSize = 12.sp)
+                        Text("Silent Standby Notification", color = TextMain, fontWeight = FontWeight.SemiBold)
+                        Text("Zero beeps/chimes. Gives one-tap Speak from any app.", color = TextMuted, fontSize = 12.sp)
                     }
                     Switch(
-                        checked = wakeOn,
+                        checked = standbyOn,
                         onCheckedChange = { enabled ->
                             if (enabled) {
-                                val ok = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                                if (ok) {
-                                    ContextCompat.startForegroundService(context, Intent(context, WakeWordService::class.java))
-                                    wakeOn = true
-                                    orchestrator.permissions.wakeWordEnabled = true
-                                } else {
+                                if (!hasMic) {
                                     micPerm.launch(Manifest.permission.RECORD_AUDIO)
+                                    return@Switch
                                 }
+                                ContextCompat.startForegroundService(context, Intent(context, WakeWordService::class.java))
+                                standbyOn = true
+                                orchestrator.permissions.wakeWordEnabled = true
                             } else {
                                 context.stopService(Intent(context, WakeWordService::class.java))
-                                wakeOn = false
+                                standbyOn = false
                                 orchestrator.permissions.wakeWordEnabled = false
                             }
                         }
@@ -560,9 +742,21 @@ private fun RealmeSetupScreen(orchestrator: AiraOrchestrator) {
             }
         }
         item {
-            SetupActionButton(
-                title = if (ignoringBattery) "1. Battery Unrestricted ✓" else "1. Set Battery → Unrestricted",
-                desc = "Prevents Realme UI from killing AIRA in standby."
+            SetupActionCard(
+                title = "Microphone Permission",
+                desc = "Required to hear voice commands.",
+                active = hasMic,
+                buttonLabel = if (hasMic) "Granted" else "Grant Mic"
+            ) {
+                micPerm.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+        item {
+            SetupActionCard(
+                title = "Battery → Unrestricted",
+                desc = "Prevents Realme UI from sleeping AIRA.",
+                active = ignoringBattery,
+                buttonLabel = "Open Setting"
             ) {
                 context.startActivity(
                     Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
@@ -572,9 +766,11 @@ private fun RealmeSetupScreen(orchestrator: AiraOrchestrator) {
             }
         }
         item {
-            SetupActionButton(
-                title = "2. Display Over Other Apps",
-                desc = "Allows AIRA's floating cyan HUD to appear over any app."
+            SetupActionCard(
+                title = "Display Over Other Apps",
+                desc = "Required for floating cyan HUD overlay.",
+                active = hasOverlay,
+                buttonLabel = "Open Setting"
             ) {
                 context.startActivity(
                     Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)
@@ -584,25 +780,33 @@ private fun RealmeSetupScreen(orchestrator: AiraOrchestrator) {
             }
         }
         item {
-            SetupActionButton(
-                title = "3. Enable AIRA Screen Control (Accessibility)",
-                desc = "Unlocks offline tap/scroll/type and on-demand screenshots."
+            SetupActionCard(
+                title = "AIRA Screen Control (Accessibility)",
+                desc = "Unlocks offline tap/scroll/type and on-demand vision.",
+                active = hasA11y,
+                buttonLabel = "Open Accessibility"
             ) {
                 context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }
         }
         item {
-            SetupActionButton(
-                title = "4. Set Default Digital Assistant",
-                desc = "Lets Power-button / assist gesture launch AIRA like Gemini/Siri."
+            SetupActionCard(
+                title = "Default Digital Assistant",
+                desc = "Lets Power-button / assist gesture launch AIRA.",
+                active = isDefaultAssistant,
+                buttonLabel = "Open Assistant Settings"
             ) {
                 context.startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }
         }
         item {
-            SetupActionButton(
-                title = "5. App Info (Enable Auto-launch / Allow Background)",
-                desc = "Inside Realme UI: Battery usage → Allow background activity + Auto-launch."
+            SetupActionCard(
+                title = "App Info (Allow Restricted Settings)",
+                desc = "On Android 16: tap ⋮ top-right → Allow restricted settings before enabling Accessibility.",
+                active = hasA11y,
+                activeText = "READY",
+                inactiveText = "CHECK",
+                buttonLabel = "Open App Info"
             ) {
                 context.startActivity(
                     Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
@@ -615,14 +819,24 @@ private fun RealmeSetupScreen(orchestrator: AiraOrchestrator) {
 }
 
 @Composable
-private fun SetupActionButton(title: String, desc: String, onClick: () -> Unit) {
+private fun SetupActionCard(
+    title: String,
+    desc: String,
+    active: Boolean,
+    activeText: String = "ACTIVE ✓",
+    inactiveText: String = "NOT ENABLED",
+    buttonLabel: String,
+    onClick: () -> Unit
+) {
     Card(colors = CardDefaults.cardColors(containerColor = SurfaceCard), modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(12.dp)) {
-            Text(title, color = TextMain, fontWeight = FontWeight.SemiBold)
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(title, color = TextMain, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                StatusChip(active = active, activeText = activeText, inactiveText = inactiveText)
+            }
             Text(desc, color = TextMuted, fontSize = 12.sp)
-            Spacer(modifier = Modifier.height(6.dp))
             OutlinedButton(onClick = onClick) {
-                Text("Open Setting")
+                Text(buttonLabel)
             }
         }
     }

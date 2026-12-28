@@ -5,9 +5,10 @@ import android.os.Bundle
 import android.service.voice.VoiceInteractionService
 import android.service.voice.VoiceInteractionSession
 import android.service.voice.VoiceInteractionSessionService
+import android.speech.RecognitionService
 import com.aira.mobile.hud.OverlayHudService
 
-/** Registers AIRA as an optional Android Digital Assistant (Power-button / swipe gesture). */
+/** Registers AIRA as a valid Android 12–16 Digital Assistant (ROLE_ASSISTANT). */
 class AiraVoiceInteractionService : VoiceInteractionService()
 
 class AiraVoiceInteractionSessionService : VoiceInteractionSessionService() {
@@ -23,4 +24,16 @@ class AiraVoiceInteractionSession(
         service.startService(Intent(service, OverlayHudService::class.java))
         hide()
     }
+}
+
+/** Required by Android 12–16 so AIRA appears in the Default Digital Assistant picker. */
+class AiraRecognitionService : RecognitionService() {
+    override fun onStartListening(recognizerIntent: Intent?, listener: Callback?) {
+        startService(Intent(this, OverlayHudService::class.java))
+        listener?.endOfSpeech()
+    }
+
+    override fun onCancel(listener: Callback?) = Unit
+
+    override fun onStopListening(listener: Callback?) = Unit
 }
