@@ -10,7 +10,8 @@ import android.speech.tts.TextToSpeech
 import java.util.Locale
 
 /**
- * Offline-preferring speech-to-text (Android SpeechRecognizer) + local TextToSpeech.
+ * Speech-to-text (Android SpeechRecognizer with offline-first + automatic online retry)
+ * and local TextToSpeech.
  */
 class SpeechEngine(private val context: Context) {
     private var tts: TextToSpeech? = null
@@ -39,45 +40,62 @@ class SpeechEngine(private val context: Context) {
         tts?.stop()
     }
 
-    fun listenOnce(onResult: (String) -> Unit, onError: (String) -> Unit) {
+    fun listenOnce(
+        onResult: (String) -> Unit,
+        onError: (String) -> Unit,
+        preferOffline: Boolean = true
+    ) {
         stopSpeaking()
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-            onError("Speech recognition is unavailable on this device.")
+            onError("Speech recognition service not found. Check Google/Speech Services in Settings.")
             return
         }
-        recognizer?.destroy()
-        val sr = SpeechRecognizer.createSpeechRecognizer(context)
-        recognizer = sr
-        sr.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) = Unit
-            override fun onBeginningOfSpeech() = Unit
-            override fun onRmsChanged(rmsdB: Float) = Unit
-            override fun onBufferReceived(buffer: ByteArray?) = Unit
-            override fun onEndOfSpeech() = Unit
-            override fun onError(error: Int) {
-                onError("Didn't catch that (code $error).")
-            }
+        try {
+            recognizer?.destroy()
+            val sr = SpeechRecognizer.createSpeechRecognizer(context)
+            recognizer = sr
+            sr.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) = Unit
+                override fun onBeginningOfSpeech() = Unit
+                override fun onRmsChanged(rmsdB: Float) = Unit
+                override fun onBufferReceived(buffer: ByteArray?) = Unit
+                override fun onEndOfSpeech() = Unit
+                override fun onError(error: Int) {
+                    // Retry once online when offline speech pack isn't installed or unavailable.
+                    if (preferOffline && error in setOf(2, 12, 13)) {
+                        listenOnce(onResult, onError, preferOffline = false)
+                        return
+                    }
+                    onError(describeError(error))
+                }
 
-            override fun onResults(results: Bundle?) {
-                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                val top = matches?.firstOrNull()?.trim().orEmpty()
-                if (top.isNotEmpty()) onResult(top) else onError("No speech detected.")
-            }
+                override fun onResults(results: Bundle?) {
+                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    val top = matches?.firstOrNull()?.trim().orEmpty()
+                    if (top.isNotEmpty()) onResult(top) else onError("No speech detected — tap Speak to try again.")
+                }
 
-            override fun onPartialResults(partialResults: Bundle?) = Unit
-            override fun onEvent(eventType: Int, params: Bundle?) = Unit
-        })
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                override fun onPartialResults(partialResults: Bundle?) = Unit
+                override fun onEvent(eventType: Int, params: Bundle?) = Unit
+            })
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOffline)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+            }
+            sr.startListening(intent)
+        } catch (exc: Exception) {
+            onError("Voice error: ${exc.message ?: exc.javaClass.simpleName}")
         }
-        sr.startListening(intent)
     }
 
     fun destroy() {
-        recognizer?.destroy()
+        try {
+            recognizer?.destroy()
+        } catch (_: Exception) {
+            // Ignore cleanup failure
+        }
         recognizer = null
         tts?.stop()
         tts?.shutdown()
@@ -88,6 +106,21 @@ class SpeechEngine(private val context: Context) {
         private val MD_LINK_RE = Regex("\\[([^]]+)]\\([^)]+\\)")
         private val URL_RE = Regex("https?://\\S+")
         private val MARKUP_RE = Regex("[*_`#]+")
+
+        fun describeError(code: Int): String = when (code) {
+            1, 2 -> "Network issue during speech recognition."
+            3 -> "Audio recording error — check mic access."
+            4 -> "Speech server error — try again."
+            5 -> "Speech client error — try again."
+            6 -> "No speech heard — try speaking closer to the mic."
+            7 -> "Didn't catch any words — try again."
+            8 -> "Mic is busy right now — wait a moment and retry."
+            9 -> "Microphone permission denied."
+            10 -> "Too many speech requests — wait a moment."
+            12 -> "Offline English pack not installed — install it in Google Voice settings."
+            13 -> "Speech language pack unavailable."
+            else -> "Speech error ($code) — try again."
+        }
 
         fun sanitizeForSpeech(text: String): String {
             var clean = text

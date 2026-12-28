@@ -58,7 +58,7 @@ class WakeWordService : Service() {
     }
 
     private fun buildNotification(): Notification {
-        val speakPending = PendingIntent.getService(
+        val speakPending = PendingIntent.getForegroundService(
             this,
             0,
             Intent(this, OverlayHudService::class.java),

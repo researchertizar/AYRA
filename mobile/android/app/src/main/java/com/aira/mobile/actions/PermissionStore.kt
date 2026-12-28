@@ -51,11 +51,13 @@ class PermissionStore(context: Context) {
         return AiraPermission.entries.filter { saved.contains(it.key) }.toSet()
     }
 
-    fun isGranted(permission: AiraPermission): Boolean = policy.isGranted(permission)
+    fun isGranted(permission: AiraPermission): Boolean = loadGranted().contains(permission)
 
     fun setGranted(permission: AiraPermission, enabled: Boolean) {
+        val next = loadGranted().toMutableSet()
+        if (enabled) next.add(permission) else next.remove(permission)
         policy.setGranted(permission, enabled)
-        prefs.edit().putStringSet(KEY_PERMS, policy.snapshot().map { it.key }.toSet()).apply()
+        prefs.edit().putStringSet(KEY_PERMS, next.map { it.key }.toSet()).apply()
     }
 
     fun revokeAll() {

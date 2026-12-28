@@ -6,6 +6,7 @@ import android.service.voice.VoiceInteractionService
 import android.service.voice.VoiceInteractionSession
 import android.service.voice.VoiceInteractionSessionService
 import android.speech.RecognitionService
+import androidx.core.content.ContextCompat
 import com.aira.mobile.hud.OverlayHudService
 
 /** Registers AIRA as a valid Android 12–16 Digital Assistant (ROLE_ASSISTANT). */
@@ -21,7 +22,7 @@ class AiraVoiceInteractionSession(
 ) : VoiceInteractionSession(service) {
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
-        service.startService(Intent(service, OverlayHudService::class.java))
+        ContextCompat.startForegroundService(service, Intent(service, OverlayHudService::class.java))
         hide()
     }
 }
@@ -29,7 +30,7 @@ class AiraVoiceInteractionSession(
 /** Required by Android 12–16 so AIRA appears in the Default Digital Assistant picker. */
 class AiraRecognitionService : RecognitionService() {
     override fun onStartListening(recognizerIntent: Intent?, listener: Callback?) {
-        startService(Intent(this, OverlayHudService::class.java))
+        ContextCompat.startForegroundService(this, Intent(this, OverlayHudService::class.java))
         listener?.endOfSpeech()
     }
 

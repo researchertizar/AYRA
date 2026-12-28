@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -304,7 +305,7 @@ private fun ChatScreen(orchestrator: AiraOrchestrator, speech: SpeechEngine) {
             OutlinedButton(
                 onClick = {
                     if (Settings.canDrawOverlays(context)) {
-                        context.startService(Intent(context, OverlayHudService::class.java))
+                        ContextCompat.startForegroundService(context, Intent(context, OverlayHudService::class.java))
                     } else {
                         status = "Enable 'Display Over Other Apps' in Realme tab first."
                     }
@@ -664,6 +665,18 @@ private fun PermissionsScreen(orchestrator: AiraOrchestrator) {
     }
 }
 
+private fun openSettingsSafely(context: Context, intent: Intent) {
+    try {
+        context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    } catch (_: Exception) {
+        try {
+            context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (_: Exception) {
+            Toast.makeText(context, "Open Settings manually on this device.", Toast.LENGTH_SHORT).show()
+        }
+    }
+}
+
 @Composable
 private fun RealmeSetupScreen(orchestrator: AiraOrchestrator) {
     val context = LocalContext.current
@@ -758,10 +771,10 @@ private fun RealmeSetupScreen(orchestrator: AiraOrchestrator) {
                 active = ignoringBattery,
                 buttonLabel = "Open Setting"
             ) {
-                context.startActivity(
+                openSettingsSafely(
+                    context,
                     Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
                         .setData(Uri.parse("package:${context.packageName}"))
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 )
             }
         }
@@ -772,10 +785,10 @@ private fun RealmeSetupScreen(orchestrator: AiraOrchestrator) {
                 active = hasOverlay,
                 buttonLabel = "Open Setting"
             ) {
-                context.startActivity(
+                openSettingsSafely(
+                    context,
                     Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)
                         .setData(Uri.parse("package:${context.packageName}"))
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 )
             }
         }
@@ -786,7 +799,7 @@ private fun RealmeSetupScreen(orchestrator: AiraOrchestrator) {
                 active = hasA11y,
                 buttonLabel = "Open Accessibility"
             ) {
-                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                openSettingsSafely(context, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             }
         }
         item {
@@ -796,7 +809,7 @@ private fun RealmeSetupScreen(orchestrator: AiraOrchestrator) {
                 active = isDefaultAssistant,
                 buttonLabel = "Open Assistant Settings"
             ) {
-                context.startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                openSettingsSafely(context, Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
             }
         }
         item {
@@ -808,10 +821,10 @@ private fun RealmeSetupScreen(orchestrator: AiraOrchestrator) {
                 inactiveText = "CHECK",
                 buttonLabel = "Open App Info"
             ) {
-                context.startActivity(
+                openSettingsSafely(
+                    context,
                     Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
                         .setData(Uri.parse("package:${context.packageName}"))
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 )
             }
         }

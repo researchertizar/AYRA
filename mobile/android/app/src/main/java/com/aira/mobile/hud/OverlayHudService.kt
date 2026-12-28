@@ -1,10 +1,15 @@
 package com.aira.mobile.hud
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
 import android.view.Gravity
@@ -12,7 +17,9 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.app.NotificationCompat
 import com.aira.mobile.AiraOrchestrator
+import com.aira.mobile.R
 import com.aira.mobile.voice.SpeechEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -21,7 +28,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
- * Floating JARVIS Cyan HUD overlay displayed over any running app when AIRA wakes.
+ * Floating JARVIS Cyan HUD overlay promoted to a microphone foreground service
+ * so Android 14–16 allows launching and capturing voice reliably from any app.
  */
 class OverlayHudService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -39,9 +47,11 @@ class OverlayHudService : Service() {
         orchestrator = AiraOrchestrator(applicationContext)
         speech = SpeechEngine(applicationContext)
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        createChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        promoteToForeground()
         if (!Settings.canDrawOverlays(this)) {
             stopSelf()
             return START_NOT_STICKY
@@ -54,6 +64,43 @@ class OverlayHudService : Service() {
             startVoiceCapture()
         }
         return START_NOT_STICKY
+    }
+
+    private fun promoteToForeground() {
+        val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_aira_orb)
+            .setContentTitle("AIRA HUD active")
+            .setContentText("Tap Close on the overlay when done")
+            .setOngoing(true)
+            .setSilent(true)
+            .build()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIF_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                )
+            } else {
+                startForeground(NOTIF_ID, notification)
+            }
+        } catch (_: Exception) {
+            // Best-effort foreground promotion if mic permission not yet granted
+        }
+    }
+
+    private fun createChannel() {
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "AIRA Overlay HUD",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            setSound(null, null)
+            enableVibration(false)
+            setShowBadge(false)
+        }
+        nm.createNotificationChannel(channel)
     }
 
     private fun showOverlay() {
@@ -148,5 +195,7 @@ class OverlayHudService : Service() {
 
     companion object {
         const val EXTRA_COMMAND = "aira_initial_command"
+        private const val CHANNEL_ID = "aira_hud_silent"
+        private const val NOTIF_ID = 1002
     }
 }
