@@ -5,85 +5,176 @@ import java.nio.charset.StandardCharsets
 
 sealed interface LocalIntent {
     data object Ack : LocalIntent
+    data object StopSpeaking : LocalIntent
     data object TimeNow : LocalIntent
     data object DateNow : LocalIntent
     data object DeviceVitals : LocalIntent
     data class Flashlight(val on: Boolean) : LocalIntent
-    data class Volume(val action: String) : LocalIntent // up | down | mute
+    data class Volume(val action: String) : LocalIntent // up | down | mute | max
     data class Media(val action: String) : LocalIntent  // play_pause | next | previous
     data class OpenApp(val query: String) : LocalIntent
+    data class OpenSettings(val panel: String) : LocalIntent // wifi | bluetooth | display | sound | dnd | location | battery | hotspot | main
+    data class OpenCamera(val selfie: Boolean = false) : LocalIntent
+    data object TakeScreenshot : LocalIntent
+    data class CopyClipboard(val text: String) : LocalIntent
+    data object ReadClipboard : LocalIntent
+    data class RememberNote(val note: String) : LocalIntent
+    data object ListMemories : LocalIntent
+    data object ClearMemories : LocalIntent
     data class SetAlarm(val hour24: Int, val minute: Int, val label: String) : LocalIntent
     data class SetTimer(val seconds: Int, val label: String) : LocalIntent
-    data class CallNumber(val target: String) : LocalIntent
-    data class SendWhatsApp(val target: String, val message: String) : LocalIntent
-    data class SendSms(val target: String, val message: String) : LocalIntent
+    data class CallNumber(val target: String) : LocalIntent // phone number OR contact name
+    data class SendWhatsApp(val target: String, val message: String) : LocalIntent // phone number OR contact name
+    data class SendSms(val target: String, val message: String) : LocalIntent // phone number OR contact name
     data class OpenUrl(val url: String) : LocalIntent
     data class TapText(val target: String) : LocalIntent
     data class Scroll(val direction: String) : LocalIntent
     data class TypeText(val text: String) : LocalIntent
-    data class GlobalNav(val action: String) : LocalIntent // back | home | recents | notifications
+    data class GlobalNav(val action: String) : LocalIntent // back | home | recents | notifications | quick_settings | lock_screen | screenshot
     data class InspectScreen(val question: String) : LocalIntent
+    data class MultiIntent(val steps: List<LocalIntent>) : LocalIntent
 }
 
 /**
  * Pure-Kotlin Tier 1 deterministic router (<20 ms, 0 MB LLM RAM).
- * Handles everyday mobile commands instantly offline before waking the local LLM.
+ * Handles everyday mobile commands, contact names, settings panels, memory notes,
+ * camera/screenshot, app aliases, and compound "and" commands offline.
  */
 object LocalIntentRouter {
     private val ACK_RE = Regex("^(ok|okay|k|thanks|thank you|got it|cool|great|alright|sure|fine|yep|yeah)[.!? ]*$", RegexOption.IGNORE_CASE)
-    private val PREFIX_RE = Regex("^(?:hey\\s+|hi\\s+)?(?:aira|ayra)[,:\\s]+", RegexOption.IGNORE_CASE)
-    private val POLITE_RE = Regex("^(?:please|can you|could you|would you)\\s+", RegexOption.IGNORE_CASE)
+    private val STOP_RE = Regex("^(?:stop|shut up|quiet|be quiet|cancel|never mind|nevermind|stop talking|silence please)[.!? ]*$", RegexOption.IGNORE_CASE)
+    private val PREFIX_RE = Regex("^(?:hey\\s+|hi\\s+|hello\\s+|yo\\s+)?(?:aira|ayra)[,:\\s]+", RegexOption.IGNORE_CASE)
+    private val POLITE_RE = Regex("^(?:please|can you|could you|would you|kindly|go ahead and)\\s+", RegexOption.IGNORE_CASE)
     private val ALARM_RE = Regex("^(?:set|add|create)\\s+(?:an?\\s+)?alarm\\s+(?:for|at)\\s+(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?(?:\\s+(?:called|named|for|label)\\s+(.+))?$", RegexOption.IGNORE_CASE)
     private val TIMER_RE = Regex("^(?:set|start)\\s+(?:a\\s+)?timer\\s+(?:for\\s+)?(\\d+)\\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)(?:\\s+(?:called|named|for)\\s+(.+))?$", RegexOption.IGNORE_CASE)
-    private val WHATSAPP_RE = Regex("^(?:send|message)\\s+(?:a\\s+)?whatsapp(?:\\s+message)?\\s+to\\s+([+\\d\\s-]+?)\\s+(?:saying|that|:)\\s+(.+)$", RegexOption.IGNORE_CASE)
-    private val SMS_RE = Regex("^(?:send|text)\\s+(?:an?\\s+)?sms\\s+to\\s+([+\\d\\s-]+?)\\s+(?:saying|that|:)\\s+(.+)$", RegexOption.IGNORE_CASE)
-    private val CALL_RE = Regex("^call\\s+([+\\d\\s-]{3,})$", RegexOption.IGNORE_CASE)
+    private val WHATSAPP_RE = Regex("^(?:send|message|wp|whatsapp)(?:\\s+a)?(?:\\s+whatsapp)?(?:\\s+message)?(?:\\s+to)?\\s+(.+?)\\s+(?:saying|that|message|:)\\s+(.+)$", RegexOption.IGNORE_CASE)
+    private val SMS_RE = Regex("^(?:send\\s+(?:an?\\s+)?sms\\s+to|sms|text)\\s+(.+?)\\s+(?:saying|that|:)\\s+(.+)$", RegexOption.IGNORE_CASE)
+    private val CALL_RE = Regex("^(?:call|dial|phone|ring)\\s+(.+)$", RegexOption.IGNORE_CASE)
     private val YT_SEARCH_RE = Regex("^(?:search\\s+(?:on\\s+)?youtube\\s+for|youtube\\s+search|play\\s+on\\s+youtube)\\s+(.+)$", RegexOption.IGNORE_CASE)
-    private val GOOGLE_RE = Regex("^(?:google|search\\s+(?:on\\s+)?google\\s+for|search\\s+web\\s+for)\\s+(.+)$", RegexOption.IGNORE_CASE)
-    private val MAPS_RE = Regex("^(?:navigate\\s+to|directions\\s+to|open\\s+maps\\s+for)\\s+(.+)$", RegexOption.IGNORE_CASE)
+    private val GOOGLE_RE = Regex("^(?:google|search\\s+(?:on\\s+)?google\\s+for|search\\s+web\\s+for|look\\s+up)\\s+(.+)$", RegexOption.IGNORE_CASE)
+    private val MAPS_RE = Regex("^(?:navigate\\s+to|directions\\s+to|open\\s+maps\\s+for|take\\s+me\\s+to)\\s+(.+)$", RegexOption.IGNORE_CASE)
     private val TAP_RE = Regex("^(?:tap|click|press)\\s+(?:on\\s+)?(?:the\\s+)?(.+)$", RegexOption.IGNORE_CASE)
     private val TYPE_RE = Regex("^type\\s+(.+)$", RegexOption.IGNORE_CASE)
     private val OPEN_APP_RE = Regex("^(?:open|launch|start)\\s+(.+)$", RegexOption.IGNORE_CASE)
-    private val SCREEN_RE = Regex("^(?:what(?:'s| is)\\s+on\\s+(?:my|the)\\s+screen|see\\s+(?:my\\s+)?screen|look\\s+at\\s+(?:my\\s+)?screen|describe\\s+(?:my\\s+)?screen|read\\s+(?:my\\s+)?screen)\\b", RegexOption.IGNORE_CASE)
+    private val COPY_RE = Regex("^copy\\s+(.+?)\\s+to\\s+clipboard$", RegexOption.IGNORE_CASE)
+    private val REMEMBER_RE = Regex("^(?:remember(?:\\s+that)?|save\\s+note|note\\s+that)\\s+(.+)$", RegexOption.IGNORE_CASE)
+    private val SCREEN_RE = Regex("^(?:what(?:'s| is)\\s+on\\s+(?:my|the)\\s+screen|see\\s+(?:my\\s+)?screen|look\\s+at\\s+(?:my\\s+)?screen|describe\\s+(?:my\\s+)?screen|read\\s+(?:my\\s+)?screen|summarize\\s+(?:my\\s+|this\\s+)?screen)\\b", RegexOption.IGNORE_CASE)
+    private val COMPOUND_SPLIT_RE = Regex("\\s+(?:and\\s+then|then|and)\\s+", RegexOption.IGNORE_CASE)
+
+    private val APP_ALIASES = mapOf(
+        "insta" to "Instagram",
+        "ig" to "Instagram",
+        "yt" to "YouTube",
+        "wa" to "WhatsApp",
+        "whats app" to "WhatsApp",
+        "gmaps" to "Maps",
+        "google maps" to "Maps",
+        "calc" to "Calculator",
+        "files" to "Files",
+        "fb" to "Facebook",
+        "tg" to "Telegram",
+        "spotify music" to "Spotify"
+    )
 
     fun route(rawPrompt: String): LocalIntent? {
         var text = rawPrompt.trim()
         if (text.isEmpty()) return null
         text = text.replace(PREFIX_RE, "").trim()
         text = text.replace(POLITE_RE, "").trim()
+
+        // Try compound deterministic command (e.g., "turn on flashlight and open camera")
+        // Avoid splitting inside messaging/note/type payloads.
+        val lowFull = text.lowercase()
+        val isPayloadCmd = lowFull.startsWith("whatsapp ") ||
+            lowFull.startsWith("send whatsapp") ||
+            lowFull.startsWith("text ") ||
+            lowFull.startsWith("sms ") ||
+            lowFull.startsWith("send sms") ||
+            lowFull.startsWith("type ") ||
+            lowFull.startsWith("remember ") ||
+            lowFull.startsWith("save note ") ||
+            lowFull.startsWith("copy ") ||
+            lowFull.startsWith("search ") ||
+            lowFull.startsWith("google ")
+        if (!isPayloadCmd && COMPOUND_SPLIT_RE.containsMatchIn(text)) {
+            val parts = COMPOUND_SPLIT_RE.split(text).map { it.trim() }.filter { it.isNotEmpty() }
+            if (parts.size in 2..3) {
+                val routed = parts.map { routeSingle(it) }
+                if (routed.all { it != null }) {
+                    return LocalIntent.MultiIntent(routed.filterNotNull())
+                }
+            }
+        }
+
+        return routeSingle(text)
+    }
+
+    private fun routeSingle(rawText: String): LocalIntent? {
+        val text = rawText.replace(POLITE_RE, "").trim()
+        if (text.isEmpty()) return null
         val low = text.lowercase().trimEnd('.', '!', '?').trim()
 
         if (ACK_RE.matches(low)) return LocalIntent.Ack
-        if (low in setOf("what time is it", "what's the time", "time", "tell me the time")) return LocalIntent.TimeNow
+        if (STOP_RE.matches(low)) return LocalIntent.StopSpeaking
+        if (low in setOf("what time is it", "what's the time", "time", "tell me the time", "current time")) return LocalIntent.TimeNow
         if (low in setOf("what is today's date", "what's today's date", "date", "what day is it", "today's date")) return LocalIntent.DateNow
-        if (low in setOf("battery", "battery level", "check battery", "vitals", "system vitals", "ram", "device status", "phone status")) {
+        if (low in setOf("battery", "battery level", "check battery", "whats my battery", "what's my battery", "vitals", "system vitals", "ram", "device status", "phone status")) {
             return LocalIntent.DeviceVitals
         }
 
-        if (low in setOf("flashlight on", "turn on flashlight", "turn on the flashlight", "torch on", "turn on torch")) {
+        if (low in setOf("flashlight on", "turn on flashlight", "turn on the flashlight", "torch on", "turn on torch", "switch on torch", "turn on light", "light on")) {
             return LocalIntent.Flashlight(true)
         }
-        if (low in setOf("flashlight off", "turn off flashlight", "turn off the flashlight", "torch off", "turn off torch")) {
+        if (low in setOf("flashlight off", "turn off flashlight", "turn off the flashlight", "torch off", "turn off torch", "switch off torch", "turn off light", "light off", "kill the light")) {
             return LocalIntent.Flashlight(false)
         }
 
         when (low) {
-            "volume up", "turn up volume", "increase volume", "louder" -> return LocalIntent.Volume("up")
-            "volume down", "turn down volume", "decrease volume", "quieter" -> return LocalIntent.Volume("down")
+            "volume up", "turn up volume", "increase volume", "louder", "raise volume" -> return LocalIntent.Volume("up")
+            "volume down", "turn down volume", "decrease volume", "quieter", "lower volume" -> return LocalIntent.Volume("down")
+            "max volume", "full volume", "volume max" -> return LocalIntent.Volume("max")
             "mute", "mute volume", "silence" -> return LocalIntent.Volume("mute")
-            "play", "pause", "play pause", "resume" -> return LocalIntent.Media("play_pause")
-            "next track", "next song", "skip song", "skip track" -> return LocalIntent.Media("next")
-            "previous track", "previous song", "last song" -> return LocalIntent.Media("previous")
+            "play", "pause", "play pause", "resume", "play music", "pause music", "stop music" -> return LocalIntent.Media("play_pause")
+            "next track", "next song", "skip song", "skip track", "next" -> return LocalIntent.Media("next")
+            "previous track", "previous song", "last song", "previous" -> return LocalIntent.Media("previous")
             "scroll down", "swipe down" -> return LocalIntent.Scroll("down")
             "scroll up", "swipe up" -> return LocalIntent.Scroll("up")
             "go back", "back" -> return LocalIntent.GlobalNav("back")
             "go home", "home screen" -> return LocalIntent.GlobalNav("home")
             "recents", "recent apps", "show recents" -> return LocalIntent.GlobalNav("recents")
             "notifications", "open notifications", "show notifications" -> return LocalIntent.GlobalNav("notifications")
+            "quick settings", "open quick settings", "control center" -> return LocalIntent.GlobalNav("quick_settings")
+            "lock screen", "lock phone", "lock my phone" -> return LocalIntent.GlobalNav("lock_screen")
+            "take a screenshot", "take screenshot", "screenshot", "capture screen" -> return LocalIntent.TakeScreenshot
+            "open camera", "camera", "take a photo", "take photo" -> return LocalIntent.OpenCamera(selfie = false)
+            "take a selfie", "selfie", "front camera" -> return LocalIntent.OpenCamera(selfie = true)
+            "what's in my clipboard", "whats in my clipboard", "read clipboard", "show clipboard" -> return LocalIntent.ReadClipboard
+            "what do you remember", "show my notes", "list memories", "my memories", "show notes" -> return LocalIntent.ListMemories
+            "forget everything", "forget everything you remember", "clear memories", "clear notes" -> return LocalIntent.ClearMemories
+            // Settings panels
+            "wifi", "wi-fi", "wifi settings", "open wifi", "turn on wifi", "turn off wifi", "internet", "internet panel", "open internet" -> return LocalIntent.OpenSettings("wifi")
+            "bluetooth", "bluetooth settings", "open bluetooth", "turn on bluetooth", "turn off bluetooth" -> return LocalIntent.OpenSettings("bluetooth")
+            "display settings", "brightness", "brightness settings", "screen brightness", "open display" -> return LocalIntent.OpenSettings("display")
+            "sound settings", "audio settings", "ringtone settings", "open sound" -> return LocalIntent.OpenSettings("sound")
+            "do not disturb", "dnd", "dnd settings", "focus mode" -> return LocalIntent.OpenSettings("dnd")
+            "hotspot", "hotspot settings", "tethering", "open hotspot" -> return LocalIntent.OpenSettings("hotspot")
+            "location settings", "gps settings", "open location" -> return LocalIntent.OpenSettings("location")
+            "battery settings", "power settings" -> return LocalIntent.OpenSettings("battery")
+            "settings", "open settings" -> return LocalIntent.OpenSettings("main")
         }
 
         if (SCREEN_RE.containsMatchIn(low)) {
             return LocalIntent.InspectScreen(text)
+        }
+
+        COPY_RE.matchEntire(text)?.let { m ->
+            val payload = m.groupValues[1].trim()
+            if (payload.isNotEmpty()) return LocalIntent.CopyClipboard(payload)
+        }
+
+        REMEMBER_RE.matchEntire(text)?.let { m ->
+            val note = m.groupValues[1].trim().trimEnd('.')
+            if (note.isNotEmpty()) return LocalIntent.RememberNote(note)
         }
 
         ALARM_RE.matchEntire(text)?.let { m ->
@@ -111,21 +202,26 @@ object LocalIntentRouter {
             return LocalIntent.SetTimer(secs, label.trim())
         }
 
-        WHATSAPP_RE.matchEntire(text)?.let { m ->
-            val target = m.groupValues[1].filter { it.isDigit() || it == '+' }
-            val msg = m.groupValues[2].trim()
-            if (target.length >= 6 && msg.isNotEmpty()) return LocalIntent.SendWhatsApp(target, msg)
+        // Only match WhatsApp when the word "whatsapp" or "wp" is actually present
+        if (low.contains("whatsapp") || low.startsWith("wp ")) {
+            WHATSAPP_RE.matchEntire(text)?.let { m ->
+                val target = m.groupValues[1].trim()
+                val msg = m.groupValues[2].trim()
+                if (target.isNotEmpty() && msg.isNotEmpty()) return LocalIntent.SendWhatsApp(target, msg)
+            }
         }
 
         SMS_RE.matchEntire(text)?.let { m ->
-            val target = m.groupValues[1].filter { it.isDigit() || it == '+' }
+            val target = m.groupValues[1].trim()
             val msg = m.groupValues[2].trim()
-            if (target.length >= 3 && msg.isNotEmpty()) return LocalIntent.SendSms(target, msg)
+            if (target.isNotEmpty() && msg.isNotEmpty()) return LocalIntent.SendSms(target, msg)
         }
 
         CALL_RE.matchEntire(text)?.let { m ->
-            val num = m.groupValues[1].filter { it.isDigit() || it == '+' }
-            if (num.length >= 3) return LocalIntent.CallNumber(num)
+            val rawTarget = m.groupValues[1].trim().trimEnd('.', '!', '?')
+            val isDigitsOnly = rawTarget.none { it.isLetter() }
+            val normalized = if (isDigitsOnly) rawTarget.filter { it.isDigit() || it == '+' } else rawTarget
+            if (normalized.length >= 2) return LocalIntent.CallNumber(normalized)
         }
 
         YT_SEARCH_RE.matchEntire(text)?.let { m ->
@@ -154,12 +250,13 @@ object LocalIntentRouter {
         }
 
         OPEN_APP_RE.matchEntire(text)?.let { m ->
-            val target = m.groupValues[1].trim().trimEnd('.', '!', '?')
-            if (target.isNotEmpty() && !target.startsWith("http")) {
-                return LocalIntent.OpenApp(target)
+            val rawTarget = m.groupValues[1].trim().trimEnd('.', '!', '?')
+            if (rawTarget.startsWith("https://") || rawTarget.startsWith("http://")) {
+                return LocalIntent.OpenUrl(rawTarget)
             }
-            if (target.startsWith("https://") || target.startsWith("http://")) {
-                return LocalIntent.OpenUrl(target)
+            val mapped = APP_ALIASES[rawTarget.lowercase()] ?: rawTarget
+            if (mapped.isNotEmpty()) {
+                return LocalIntent.OpenApp(mapped)
             }
         }
 

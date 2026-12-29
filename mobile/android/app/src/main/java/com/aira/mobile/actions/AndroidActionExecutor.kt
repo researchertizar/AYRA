@@ -1,6 +1,8 @@
 package com.aira.mobile.actions
 
 import android.app.ActivityManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -9,38 +11,106 @@ import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
 import android.os.BatteryManager
+import android.os.Build
 import android.provider.AlarmClock
+import android.provider.MediaStore
+import android.provider.Settings
 import android.view.KeyEvent
 import com.aira.mobile.brain.LocalIntent
+import com.aira.mobile.memory.AiraDatabase
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+data class ActionOutcome(
+    val reply: String,
+    val badge: String? = null
+)
+
+data class InstalledAppInfo(
+    val label: String,
+    val packageName: String
+)
+
 /**
- * Executes Tier 1 native Android intents, system controls, and Accessibility actions
- * behind revocable PermissionStore categories.
+ * Executes Tier 1 native Android intents, contact-aware calls/WhatsApp/SMS,
+ * settings panels, camera/screenshot, clipboard, memory notes, and Accessibility actions.
  */
 class AndroidActionExecutor(
     private val context: Context,
-    private val permissions: PermissionStore
+    private val permissions: PermissionStore,
+    private val database: AiraDatabase? = null
 ) {
-    fun execute(intent: LocalIntent): String = when (intent) {
-        LocalIntent.Ack -> "Standing by."
+    private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private var torchCallback: CameraManager.TorchCallback? = null
+
+    @Volatile
+    var isTorchOn: Boolean = false
+        private set
+
+    init {
+        registerTorchMonitor()
+    }
+
+    private fun registerTorchMonitor() {
+        try {
+            val cb = object : CameraManager.TorchCallback() {
+                override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
+                    isTorchOn = enabled
+                }
+            }
+            cameraManager.registerTorchCallback(cb, null)
+            torchCallback = cb
+        } catch (_: Exception) {
+            // Optional hardware callback
+        }
+    }
+
+    fun release() {
+        torchCallback?.let {
+            try {
+                cameraManager.unregisterTorchCallback(it)
+            } catch (_: Exception) {
+                // Best effort
+            }
+        }
+        torchCallback = null
+    }
+
+    fun execute(intent: LocalIntent): String = executeDetailed(intent).reply
+
+    fun executeDetailed(intent: LocalIntent): ActionOutcome = when (intent) {
+        LocalIntent.Ack -> ActionOutcome("Standing by.", "READY")
+        LocalIntent.StopSpeaking -> ActionOutcome("Okay, stopped.", "STOPPED")
         LocalIntent.TimeNow -> {
             val fmt = SimpleDateFormat("h:mm a", Locale.getDefault())
-            "It's ${fmt.format(Date())}."
+            ActionOutcome("It's ${fmt.format(Date())}.", "TIME")
         }
         LocalIntent.DateNow -> {
             val fmt = SimpleDateFormat("EEEE, MMMM d, yyyy", Locale.getDefault())
-            "Today is ${fmt.format(Date())}."
+            ActionOutcome("Today is ${fmt.format(Date())}.", "DATE")
         }
         LocalIntent.DeviceVitals -> readVitals()
         is LocalIntent.Flashlight -> requireSystem { toggleFlashlight(intent.on) }
         is LocalIntent.Volume -> requireSystem { adjustVolume(intent.action) }
         is LocalIntent.Media -> requireSystem { sendMediaKey(intent.action) }
         is LocalIntent.OpenApp -> requireSystem { launchApp(intent.query) }
+        is LocalIntent.OpenSettings -> requireSystem { openSettingsPanel(intent.panel) }
+        is LocalIntent.OpenCamera -> requireSystem { openCamera(intent.selfie) }
+        LocalIntent.TakeScreenshot -> requireA11y { svc ->
+            if (svc.performGlobal("screenshot")) {
+                ActionOutcome("Screenshot captured.", "SCREENSHOT")
+            } else {
+                ActionOutcome("Couldn't trigger screenshot on this screen.")
+            }
+        }
+        is LocalIntent.CopyClipboard -> copyClipboard(intent.text)
+        LocalIntent.ReadClipboard -> readClipboard()
+        is LocalIntent.RememberNote -> rememberNote(intent.note)
+        LocalIntent.ListMemories -> listMemories()
+        LocalIntent.ClearMemories -> clearMemories()
         is LocalIntent.SetAlarm -> requireSystem { setAlarm(intent.hour24, intent.minute, intent.label) }
         is LocalIntent.SetTimer -> requireSystem { setTimer(intent.seconds, intent.label) }
         is LocalIntent.OpenUrl -> requireSystem { openUrl(intent.url) }
@@ -49,38 +119,66 @@ class AndroidActionExecutor(
         is LocalIntent.SendSms -> requireCallsSms { openSms(intent.target, intent.message) }
         is LocalIntent.TapText -> requireA11y { svc ->
             val hit = svc.tapByText(intent.target)
-            if (hit != null) "Tapped $hit." else "I couldn't find '${intent.target}' on screen."
+            if (hit != null) ActionOutcome("Tapped $hit.", "TAP · ${hit.take(14).uppercase()}")
+            else ActionOutcome("I couldn't find '${intent.target}' on screen.")
         }
         is LocalIntent.Scroll -> requireA11y { svc ->
-            if (svc.scroll(intent.direction)) "Scrolled ${intent.direction}." else "Couldn't scroll."
+            if (svc.scroll(intent.direction)) {
+                ActionOutcome("Scrolled ${intent.direction}.", "SCROLL ${intent.direction.uppercase()}")
+            } else ActionOutcome("Couldn't scroll.")
         }
         is LocalIntent.TypeText -> requireA11y { svc ->
-            if (svc.typeIntoFocused(intent.text)) "Typed." else "Tap an input box first, then try again."
+            if (svc.typeIntoFocused(intent.text)) {
+                ActionOutcome("Typed into the input field.", "TYPED")
+            } else ActionOutcome("No editable text field found on screen right now.")
         }
         is LocalIntent.GlobalNav -> requireA11y { svc ->
-            if (svc.performGlobal(intent.action)) "Done." else "Couldn't perform ${intent.action}."
+            if (svc.performGlobal(intent.action)) {
+                ActionOutcome("Done.", intent.action.replace('_', ' ').uppercase())
+            } else ActionOutcome("Couldn't perform ${intent.action}.")
         }
-        is LocalIntent.InspectScreen -> "VISION_REQUEST"
+        is LocalIntent.InspectScreen -> ActionOutcome("VISION_REQUEST")
+        is LocalIntent.MultiIntent -> {
+            val results = intent.steps.take(3).map { executeDetailed(it) }
+            val mergedReply = results.joinToString(" ") { it.reply }
+            val badge = results.mapNotNull { it.badge }.take(2).joinToString(" + ").ifBlank { "MULTI" }
+            ActionOutcome(mergedReply, badge)
+        }
     }
 
-    private inline fun requireSystem(block: () -> String): String =
+    fun listInstalledApps(): List<InstalledAppInfo> {
+        val pm = context.packageManager
+        val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        return pm.queryIntentActivities(mainIntent, 0)
+            .map {
+                InstalledAppInfo(
+                    label = it.loadLabel(pm).toString().trim(),
+                    packageName = it.activityInfo.packageName
+                )
+            }
+            .filter { it.label.isNotEmpty() && it.packageName != context.packageName }
+            .distinctBy { it.packageName }
+            .sortedBy { it.label.lowercase() }
+    }
+
+    private inline fun requireSystem(block: () -> ActionOutcome): ActionOutcome =
         if (permissions.isGranted(AiraPermission.SYSTEM_APPS)) block()
-        else "Enable 'Apps & System Controls' in Permissions first."
+        else ActionOutcome("Enable 'Apps & System Controls' in System tab first.", "LOCKED")
 
-    private inline fun requireCallsSms(block: () -> String): String =
+    private inline fun requireCallsSms(block: () -> ActionOutcome): ActionOutcome =
         if (permissions.isGranted(AiraPermission.CALLS_SMS)) block()
-        else "Enable 'Calls, SMS & WhatsApp' in Permissions first."
+        else ActionOutcome("Enable 'Calls, SMS & WhatsApp' in System tab first.", "LOCKED")
 
-    private inline fun requireA11y(block: (AiraAccessibilityService) -> String): String {
+    private inline fun requireA11y(block: (AiraAccessibilityService) -> ActionOutcome): ActionOutcome {
         if (!permissions.isGranted(AiraPermission.ACCESSIBILITY)) {
-            return "Enable 'Screen Control (Accessibility)' in Permissions first."
+            return ActionOutcome("Enable 'Screen Control (Accessibility)' in System tab first.", "LOCKED")
         }
         val svc = AiraAccessibilityService.instance
-            ?: return "Turn on AIRA Screen Control in Android Accessibility settings (see Realme Setup tab)."
+            ?: return ActionOutcome("Turn on AIRA Screen Control in Android Accessibility settings (System tab).", "SETUP")
         return block(svc)
     }
 
-    private fun readVitals(): String {
+    private fun readVitals(): ActionOutcome {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val mem = ActivityManager.MemoryInfo()
         am.getMemoryInfo(mem)
@@ -89,68 +187,167 @@ class AndroidActionExecutor(
         val batteryIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val plugged = (batteryIntent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
         val pct = if (level >= 0 && scale > 0) (level * 100) / scale else -1
-        return String.format(
-            Locale.getDefault(),
-            "Battery %d%%, RAM %.1f GB free of %.1f GB.",
-            pct,
-            availGb,
-            totalGb
+        val chargeStr = if (plugged) " (charging)" else ""
+        return ActionOutcome(
+            reply = String.format(
+                Locale.getDefault(),
+                "Battery %d%%%s, %.1f GB RAM free of %.1f GB.",
+                pct,
+                chargeStr,
+                availGb,
+                totalGb
+            ),
+            badge = "BATTERY $pct%"
         )
     }
 
-    private fun toggleFlashlight(on: Boolean): String {
-        val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        val camId = cm.cameraIdList.firstOrNull { id ->
-            cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-        } ?: return "No flashlight found on this device."
+    private fun toggleFlashlight(on: Boolean): ActionOutcome {
+        val camId = cameraManager.cameraIdList.firstOrNull { id ->
+            cameraManager.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        } ?: return ActionOutcome("No flashlight found on this device.")
         return try {
-            cm.setTorchMode(camId, on)
-            if (on) "Flashlight on." else "Flashlight off."
+            cameraManager.setTorchMode(camId, on)
+            isTorchOn = on
+            ActionOutcome(if (on) "Flashlight on." else "Flashlight off.", if (on) "TORCH ON" else "TORCH OFF")
         } catch (_: Exception) {
-            "Couldn't toggle flashlight right now."
+            ActionOutcome("Couldn't toggle flashlight right now.")
         }
     }
 
-    private fun adjustVolume(action: String): String {
+    private fun adjustVolume(action: String): ActionOutcome {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        when (action) {
+        when (action.lowercase()) {
             "up" -> am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
             "down" -> am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+            "max" -> {
+                val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, max, AudioManager.FLAG_SHOW_UI)
+            }
             "mute" -> am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI)
         }
-        return "Volume updated."
+        return ActionOutcome("Volume updated.", "VOLUME ${action.uppercase()}")
     }
 
-    private fun sendMediaKey(action: String): String {
+    private fun sendMediaKey(action: String): ActionOutcome {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        val code = when (action) {
+        val code = when (action.lowercase()) {
             "next" -> KeyEvent.KEYCODE_MEDIA_NEXT
             "previous" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
             else -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
         }
         am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
         am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
-        return "Done."
+        val label = when (action.lowercase()) {
+            "next" -> "Skipped to next track."
+            "previous" -> "Went to previous track."
+            else -> "Toggled media playback."
+        }
+        return ActionOutcome(label, "MEDIA")
     }
 
-    private fun launchApp(query: String): String {
+    private fun launchApp(query: String): ActionOutcome {
         val pm = context.packageManager
         val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val apps = pm.queryIntentActivities(mainIntent, 0)
         val needle = query.trim().lowercase()
         val match = apps.firstOrNull { it.loadLabel(pm).toString().lowercase() == needle }
+            ?: apps.firstOrNull { it.loadLabel(pm).toString().lowercase().startsWith(needle) }
             ?: apps.firstOrNull { it.loadLabel(pm).toString().lowercase().contains(needle) }
             ?: apps.firstOrNull { it.activityInfo.packageName.lowercase().contains(needle) }
-            ?: return "I couldn't find an installed app named '$query'."
+            ?: return ActionOutcome("I couldn't find an installed app named '$query'.")
+        val appLabel = match.loadLabel(pm).toString()
         val launch = pm.getLaunchIntentForPackage(match.activityInfo.packageName)
-            ?: return "Found ${match.loadLabel(pm)}, but couldn't launch it."
+            ?: return ActionOutcome("Found $appLabel, but couldn't launch it.")
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(launch)
-        return "Opening ${match.loadLabel(pm)}."
+        return ActionOutcome("Opening $appLabel.", "APP · ${appLabel.take(14).uppercase()}")
     }
 
-    private fun setAlarm(hour24: Int, minute: Int, label: String): String {
+    private fun openSettingsPanel(panel: String): ActionOutcome {
+        val intent = when (panel.lowercase()) {
+            "wifi", "internet" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY)
+            } else {
+                Intent(Settings.ACTION_WIFI_SETTINGS)
+            }
+            "bluetooth" -> Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
+            "display", "brightness" -> Intent(Settings.ACTION_DISPLAY_SETTINGS)
+            "sound" -> Intent(Settings.ACTION_SOUND_SETTINGS)
+            "dnd" -> Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
+            "hotspot" -> Intent(Settings.ACTION_WIRELESS_SETTINGS)
+            "location" -> Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+            "battery" -> Intent(Intent.ACTION_POWER_USAGE_SUMMARY)
+            else -> Intent(Settings.ACTION_SETTINGS)
+        }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+        return try {
+            context.startActivity(intent)
+            ActionOutcome("Opened ${panel.replace('_', ' ')} settings.", "SETTINGS · ${panel.uppercase()}")
+        } catch (_: Exception) {
+            try {
+                context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                ActionOutcome("Opened Android Settings.", "SETTINGS")
+            } catch (_: Exception) {
+                ActionOutcome("Couldn't open Settings on this device.")
+            }
+        }
+    }
+
+    private fun openCamera(selfie: Boolean): ActionOutcome {
+        val intent = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (selfie) {
+                putExtra("android.intent.extras.CAMERA_FACING", 1)
+                putExtra("android.intent.extras.LENS_FACING_FRONT", 1)
+                putExtra("android.intent.extra.USE_FRONT_CAMERA", true)
+            }
+        }
+        return try {
+            context.startActivity(intent)
+            ActionOutcome(if (selfie) "Opening selfie camera." else "Opening camera.", "CAMERA")
+        } catch (_: Exception) {
+            ActionOutcome("Couldn't open the camera app.")
+        }
+    }
+
+    private fun copyClipboard(text: String): ActionOutcome {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("AIRA", text))
+        return ActionOutcome("Copied to clipboard.", "CLIPBOARD")
+    }
+
+    private fun readClipboard(): ActionOutcome {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val text = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+        return if (text.isEmpty()) {
+            ActionOutcome("Your clipboard is empty.", "CLIPBOARD")
+        } else {
+            ActionOutcome("Clipboard says: ${text.take(220)}", "CLIPBOARD")
+        }
+    }
+
+    private fun rememberNote(note: String): ActionOutcome {
+        database?.addMemoryNote(note)
+        return ActionOutcome("Got it — I'll remember: $note", "MEMORY SAVED")
+    }
+
+    private fun listMemories(): ActionOutcome {
+        val notes = database?.listMemoryNotes(10).orEmpty()
+        return if (notes.isEmpty()) {
+            ActionOutcome("I don't have any saved notes yet. Say 'remember that...' to save one.", "MEMORY")
+        } else {
+            ActionOutcome("Here's what I remember: ${notes.joinToString("; ")}.", "MEMORY · ${notes.size}")
+        }
+    }
+
+    private fun clearMemories(): ActionOutcome {
+        database?.clearMemoryNotes()
+        return ActionOutcome("Cleared all saved notes.", "MEMORY CLEARED")
+    }
+
+    private fun setAlarm(hour24: Int, minute: Int, label: String): ActionOutcome {
         val i = Intent(AlarmClock.ACTION_SET_ALARM).apply {
             putExtra(AlarmClock.EXTRA_HOUR, hour24)
             putExtra(AlarmClock.EXTRA_MINUTES, minute)
@@ -160,13 +357,14 @@ class AndroidActionExecutor(
         }
         return try {
             context.startActivity(i)
-            String.format(Locale.getDefault(), "Alarm set for %02d:%02d.", hour24, minute)
+            val stamp = String.format(Locale.getDefault(), "%02d:%02d", hour24, minute)
+            ActionOutcome("Alarm set for $stamp.", "ALARM $stamp")
         } catch (_: Exception) {
-            "Couldn't open the Clock app to set that alarm."
+            ActionOutcome("Couldn't open the Clock app to set that alarm.")
         }
     }
 
-    private fun setTimer(seconds: Int, label: String): String {
+    private fun setTimer(seconds: Int, label: String): ActionOutcome {
         val i = Intent(AlarmClock.ACTION_SET_TIMER).apply {
             putExtra(AlarmClock.EXTRA_LENGTH, seconds)
             putExtra(AlarmClock.EXTRA_MESSAGE, label)
@@ -175,48 +373,91 @@ class AndroidActionExecutor(
         }
         return try {
             context.startActivity(i)
-            "Timer started for $seconds seconds."
+            val nice = if (seconds >= 60 && seconds % 60 == 0) "${seconds / 60}m" else "${seconds}s"
+            ActionOutcome("Timer started for $nice.", "TIMER $nice")
         } catch (_: Exception) {
-            "Couldn't start that timer."
+            ActionOutcome("Couldn't start that timer.")
         }
     }
 
-    private fun openUrl(url: String): String {
+    private fun openUrl(url: String): ActionOutcome {
         val parsed = Uri.parse(url)
         if (parsed.scheme != "https" && parsed.scheme != "http") {
-            return "Blocked non-web URL."
+            return ActionOutcome("Blocked non-web URL.")
         }
         val i = Intent(Intent.ACTION_VIEW, parsed).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(i)
-        return "Opening."
+        val badge = when {
+            url.contains("youtube.com") -> "YOUTUBE"
+            url.contains("google.com/maps") -> "MAPS"
+            url.contains("google.com/search") -> "SEARCH"
+            else -> "WEB"
+        }
+        return ActionOutcome("Opening $badge.", badge)
     }
 
-    private fun startCall(number: String): String {
-        // Use ACTION_DIAL by default so the user confirms before placing a cellular call.
+    private fun resolveTargetPhone(rawTarget: String): Pair<String, String>? {
+        val target = rawTarget.trim()
+        if (ContactResolver.looksLikePhoneNumber(target)) {
+            val num = ContactResolver.normalizePhone(target)
+            return num to num
+        }
+        val contact = ContactResolver.resolve(context, target) ?: return null
+        return contact.displayName to contact.phoneNumber
+    }
+
+    private fun startCall(rawTarget: String): ActionOutcome {
+        val resolved = resolveTargetPhone(rawTarget)
+        if (resolved == null) {
+            return if (!ContactResolver.hasPermission(context) && !ContactResolver.looksLikePhoneNumber(rawTarget)) {
+                ActionOutcome("Grant Contacts permission in System tab so I can look up '$rawTarget' by name.", "CONTACTS")
+            } else {
+                ActionOutcome("Couldn't find a contact named '$rawTarget'.")
+            }
+        }
+        val (label, number) = resolved
         val i = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$number")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(i)
-        return "Ready to call $number — tap dial to confirm."
+        return ActionOutcome("Ready to call $label — tap dial to confirm.", "DIALING · ${label.take(12).uppercase()}")
     }
 
-    private fun openWhatsApp(number: String, message: String): String {
+    private fun openWhatsApp(rawTarget: String, message: String): ActionOutcome {
+        val resolved = resolveTargetPhone(rawTarget)
+        if (resolved == null) {
+            return if (!ContactResolver.hasPermission(context) && !ContactResolver.looksLikePhoneNumber(rawTarget)) {
+                ActionOutcome("Grant Contacts permission in System tab to message '$rawTarget' by name.", "CONTACTS")
+            } else {
+                ActionOutcome("Couldn't find a contact named '$rawTarget'.")
+            }
+        }
+        val (label, number) = resolved
         val digits = number.filter { it.isDigit() }
         val encoded = URLEncoder.encode(message, StandardCharsets.UTF_8.name())
         val uri = Uri.parse("https://wa.me/$digits?text=$encoded")
         val i = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return try {
             context.startActivity(i)
-            "Opened WhatsApp message — tap send to confirm."
+            ActionOutcome("WhatsApp draft ready for $label — tap send.", "WHATSAPP")
         } catch (_: Exception) {
-            "WhatsApp doesn't appear to be installed."
+            ActionOutcome("WhatsApp doesn't appear to be installed.")
         }
     }
 
-    private fun openSms(number: String, message: String): String {
+    private fun openSms(rawTarget: String, message: String): ActionOutcome {
+        val resolved = resolveTargetPhone(rawTarget)
+        if (resolved == null) {
+            return if (!ContactResolver.hasPermission(context) && !ContactResolver.looksLikePhoneNumber(rawTarget)) {
+                ActionOutcome("Grant Contacts permission in System tab to text '$rawTarget' by name.", "CONTACTS")
+            } else {
+                ActionOutcome("Couldn't find a contact named '$rawTarget'.")
+            }
+        }
+        val (label, number) = resolved
         val i = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:$number")).apply {
             putExtra("sms_body", message)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(i)
-        return "SMS drafted for $number — tap send to confirm."
+        return ActionOutcome("SMS drafted for $label — tap send.", "SMS")
     }
 }

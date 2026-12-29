@@ -6,15 +6,15 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 
 enum class AiraPermission(val key: String, val title: String, val description: String) {
-    SYSTEM_APPS("system_apps", "Apps & System Controls", "Launch apps, flashlight, alarms, timers, volume, media."),
-    CALLS_SMS("calls_sms", "Calls, SMS & WhatsApp", "Initiate phone calls, SMS, and WhatsApp chats."),
-    ACCESSIBILITY("accessibility", "Screen Control (Accessibility)", "Tap buttons, scroll, type, and navigate inside apps locally."),
-    VISION("vision", "On-Demand Screen Vision", "Capture in-memory screenshots when you ask AIRA to see the screen."),
-    CLOUD_FALLBACK("cloud_fallback", "Optional Cloud Fallback", "Allow opt-in OpenRouter/Gemini calls (OFF by default).")
+    SYSTEM_APPS("system_apps", "Apps & System Controls", "Launch apps, flashlight, alarms, timers, volume, media, settings panels."),
+    CALLS_SMS("calls_sms", "Calls, SMS & WhatsApp", "Open pre-filled dialer, SMS, and WhatsApp chats (always asks before sending)."),
+    ACCESSIBILITY("accessibility", "Screen Control (Accessibility)", "Tap buttons, scroll, type, screenshot, and read active screen text offline."),
+    VISION("vision", "On-Demand Screen Reading", "Inspect the current screen only when you explicitly ask AIRA."),
+    CLOUD_FALLBACK("cloud_fallback", "Optional Cloud Brain", "Allow opt-in OpenRouter/Gemini fallback (OFF by default).")
 }
 
 /** Pure-Kotlin permission policy (unit-testable on JVM without Android framework). */
-class PermissionPolicy(initialGranted: Set<AiraPermission> = setOf(AiraPermission.SYSTEM_APPS)) {
+class PermissionPolicy(initialGranted: Set<AiraPermission> = setOf(AiraPermission.SYSTEM_APPS, AiraPermission.CALLS_SMS)) {
     private val granted = initialGranted.toMutableSet()
 
     fun isGranted(permission: AiraPermission): Boolean = granted.contains(permission)
@@ -44,10 +44,9 @@ class PermissionStore(context: Context) {
         )
     }
 
-    private val policy = PermissionPolicy(loadGranted())
-
     private fun loadGranted(): Set<AiraPermission> {
-        val saved = prefs.getStringSet(KEY_PERMS, null) ?: return setOf(AiraPermission.SYSTEM_APPS)
+        val saved = prefs.getStringSet(KEY_PERMS, null)
+            ?: return setOf(AiraPermission.SYSTEM_APPS, AiraPermission.CALLS_SMS)
         return AiraPermission.entries.filter { saved.contains(it.key) }.toSet()
     }
 
@@ -56,12 +55,10 @@ class PermissionStore(context: Context) {
     fun setGranted(permission: AiraPermission, enabled: Boolean) {
         val next = loadGranted().toMutableSet()
         if (enabled) next.add(permission) else next.remove(permission)
-        policy.setGranted(permission, enabled)
         prefs.edit().putStringSet(KEY_PERMS, next.map { it.key }.toSet()).apply()
     }
 
     fun revokeAll() {
-        policy.revokeAll()
         prefs.edit().putStringSet(KEY_PERMS, emptySet()).apply()
     }
 
@@ -81,11 +78,16 @@ class PermissionStore(context: Context) {
         get() = prefs.getBoolean(KEY_WAKE_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_WAKE_ENABLED, value).apply()
 
+    var selectedModelFile: String
+        get() = prefs.getString(KEY_SELECTED_MODEL, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_SELECTED_MODEL, value.trim()).apply()
+
     companion object {
         private const val KEY_PERMS = "granted_permissions"
         private const val KEY_PROVIDER = "cloud_provider"
         private const val KEY_MODEL = "cloud_model"
         private const val KEY_API_KEY = "cloud_api_key"
         private const val KEY_WAKE_ENABLED = "wake_word_enabled"
+        private const val KEY_SELECTED_MODEL = "selected_model_file"
     }
 }

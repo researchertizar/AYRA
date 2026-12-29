@@ -15,9 +15,47 @@ import java.io.ByteArrayOutputStream
 import java.util.ArrayDeque
 import kotlin.math.roundToInt
 
+data class ScreenSnapshot(
+    val packageName: String,
+    val appLabel: String,
+    val texts: List<String>,
+    val clickableLabels: List<String>,
+    val focusedHint: String?
+) {
+    fun toCompactPromptText(maxChars: Int = 1400): String {
+        val sb = StringBuilder()
+        sb.append("Active app: ").append(appLabel.ifBlank { packageName }).append('\n')
+        if (texts.isNotEmpty()) {
+            sb.append("Visible text: ").append(texts.take(35).joinToString(" | ")).append('\n')
+        }
+        if (clickableLabels.isNotEmpty()) {
+            sb.append("Buttons/controls: ").append(clickableLabels.take(20).joinToString(", ")).append('\n')
+        }
+        if (!focusedHint.isNullOrBlank()) {
+            sb.append("Input field: ").append(focusedHint)
+        }
+        return sb.toString().trim().take(maxChars)
+    }
+
+    fun toSpokenSummary(): String {
+        val app = appLabel.ifBlank { packageName.substringAfterLast('.') }.ifBlank { "this screen" }
+        if (texts.isEmpty() && clickableLabels.isEmpty()) {
+            return "You're in $app. I couldn't read any visible text nodes here."
+        }
+        val snippets = texts.take(6).joinToString(", ") { it.take(48) }
+        val buttons = clickableLabels.take(5).joinToString(", ") { it.take(28) }
+        return buildString {
+            append("You're in ").append(app).append(". ")
+            if (snippets.isNotEmpty()) append("Visible text: ").append(snippets).append(". ")
+            if (buttons.isNotEmpty()) append("Controls: ").append(buttons).append('.')
+        }.trim()
+    }
+}
+
 /**
  * User-enabled Android Accessibility Service providing fast local UI control
- * (tap by label, scroll, type, global navigation) and on-demand in-memory screenshots.
+ * (tap by label, scroll, smart auto-focus type, global navigation, offline UI reading)
+ * and on-demand in-memory screenshots.
  */
 class AiraAccessibilityService : AccessibilityService() {
 
@@ -37,6 +75,67 @@ class AiraAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         if (instance === this) instance = null
         super.onDestroy()
+    }
+
+    fun captureUiSnapshot(maxNodes: Int = 350): ScreenSnapshot? {
+        val root = rootInActiveWindow ?: return null
+        val pkg = root.packageName?.toString().orEmpty()
+        val appLabel = try {
+            if (pkg.isNotEmpty()) {
+                val info = packageManager.getApplicationInfo(pkg, 0)
+                packageManager.getApplicationLabel(info).toString()
+            } else ""
+        } catch (_: Exception) {
+            pkg.substringAfterLast('.')
+        }
+
+        val texts = LinkedHashSet<String>()
+        val clickables = LinkedHashSet<String>()
+        var focusedHint: String? = null
+
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+
+        while (queue.isNotEmpty() && visited < maxNodes) {
+            val node = queue.removeFirst()
+            visited++
+            if (!node.isVisibleToUser) continue
+
+            val textVal = node.text?.toString()?.trim().orEmpty()
+            val descVal = node.contentDescription?.toString()?.trim().orEmpty()
+            val hintVal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                node.hintText?.toString()?.trim().orEmpty()
+            } else ""
+
+            if (node.isEditable && focusedHint == null) {
+                focusedHint = hintVal.ifBlank { descVal.ifBlank { textVal.ifBlank { "text input" } } }
+            }
+
+            val primaryLabel = when {
+                textVal.isNotEmpty() -> textVal
+                descVal.isNotEmpty() -> descVal
+                else -> ""
+            }
+            if (primaryLabel.length in 2..140) {
+                if (node.isClickable) {
+                    clickables.add(primaryLabel)
+                } else {
+                    texts.add(primaryLabel)
+                }
+            }
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.add(it) }
+            }
+        }
+
+        return ScreenSnapshot(
+            packageName = pkg,
+            appLabel = appLabel,
+            texts = texts.toList(),
+            clickableLabels = clickables.toList(),
+            focusedHint = focusedHint
+        )
     }
 
     fun tapByText(query: String, maxNodes: Int = 400): String? {
@@ -100,11 +199,32 @@ class AiraAccessibilityService : AccessibilityService() {
 
     fun typeIntoFocused(text: String): Boolean {
         val root = rootInActiveWindow ?: return false
-        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
-        return focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        if (focused != null && focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+            return true
+        }
+        // Fallback: auto-locate the first visible editable field on screen.
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 300) {
+            val node = queue.removeFirst()
+            visited++
+            if (node.isVisibleToUser && node.isEditable) {
+                node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                    return true
+                }
+            }
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        return false
     }
 
     fun scroll(direction: String): Boolean {
@@ -137,11 +257,14 @@ class AiraAccessibilityService : AccessibilityService() {
         return dispatchGesture(gesture, null, null)
     }
 
-    fun performGlobal(actionName: String): Boolean = when (actionName) {
+    fun performGlobal(actionName: String): Boolean = when (actionName.lowercase()) {
         "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
         "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
         "recents" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
         "notifications" -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+        "quick_settings" -> performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+        "lock_screen" -> performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+        "screenshot" -> performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
         else -> false
     }
 
