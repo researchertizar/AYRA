@@ -30,7 +30,7 @@ class PermissionPolicy(initialGranted: Set<AiraPermission> = setOf(AiraPermissio
     fun snapshot(): Set<AiraPermission> = granted.toSet()
 }
 
-class PermissionStore(context: Context) {
+class PermissionStore(private val context: Context) {
     private val prefs: SharedPreferences = run {
         val masterKey = MasterKey.Builder(context)
             .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
@@ -42,6 +42,11 @@ class PermissionStore(context: Context) {
             EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
             EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
         )
+    }
+
+    private fun bootPrefs(): SharedPreferences {
+        val dp = context.createDeviceProtectedStorageContext()
+        return dp.getSharedPreferences(BOOT_PREFS_NAME, Context.MODE_PRIVATE)
     }
 
     private fun loadGranted(): Set<AiraPermission> {
@@ -76,7 +81,14 @@ class PermissionStore(context: Context) {
 
     var wakeWordEnabled: Boolean
         get() = prefs.getBoolean(KEY_WAKE_ENABLED, false)
-        set(value) = prefs.edit().putBoolean(KEY_WAKE_ENABLED, value).apply()
+        set(value) {
+            prefs.edit().putBoolean(KEY_WAKE_ENABLED, value).apply()
+            try {
+                bootPrefs().edit().putBoolean(KEY_WAKE_ENABLED, value).apply()
+            } catch (_: Exception) {
+                // Best effort device-protected mirror for LOCKED_BOOT_COMPLETED
+            }
+        }
 
     var selectedModelFile: String
         get() = prefs.getString(KEY_SELECTED_MODEL, "") ?: ""
@@ -87,12 +99,21 @@ class PermissionStore(context: Context) {
         set(value) = prefs.edit().putString(KEY_WAKE_SENSITIVITY, value).apply()
 
     companion object {
+        const val BOOT_PREFS_NAME = "aira_boot_prefs"
+        const val KEY_WAKE_ENABLED = "wake_word_enabled"
         private const val KEY_PERMS = "granted_permissions"
         private const val KEY_PROVIDER = "cloud_provider"
         private const val KEY_MODEL = "cloud_model"
         private const val KEY_API_KEY = "cloud_api_key"
-        private const val KEY_WAKE_ENABLED = "wake_word_enabled"
         private const val KEY_SELECTED_MODEL = "selected_model_file"
         private const val KEY_WAKE_SENSITIVITY = "wake_sensitivity"
+
+        fun isWakeEnabledFromBootStorage(context: Context): Boolean = try {
+            val dp = context.createDeviceProtectedStorageContext()
+            dp.getSharedPreferences(BOOT_PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_WAKE_ENABLED, false)
+        } catch (_: Exception) {
+            false
+        }
     }
 }

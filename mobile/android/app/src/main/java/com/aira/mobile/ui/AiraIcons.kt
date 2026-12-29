@@ -321,6 +321,26 @@ object AiraIcons {
         }
     }
 
+    val HistoryLog: ImageVector by lazy {
+        strokeIcon("AiraHistoryLog") {
+            moveTo(6f, 4f); horizontalLineTo(18f); verticalLineTo(20f); horizontalLineTo(6f); close()
+            moveTo(9f, 8.5f); horizontalLineTo(15f)
+            moveTo(9f, 12f); horizontalLineTo(15f)
+            moveTo(9f, 15.5f); horizontalLineTo(13f)
+        }
+    }
+
+    val Keyboard: ImageVector by lazy {
+        strokeIcon("AiraKeyboard") {
+            moveTo(3f, 6.5f); horizontalLineTo(21f); verticalLineTo(17.5f); horizontalLineTo(3f); close()
+            moveTo(6.5f, 10f); horizontalLineTo(7.5f)
+            moveTo(10.5f, 10f); horizontalLineTo(11.5f)
+            moveTo(14.5f, 10f); horizontalLineTo(15.5f)
+            moveTo(17.5f, 10f); horizontalLineTo(18f)
+            moveTo(8f, 14f); horizontalLineTo(16f)
+        }
+    }
+
     val GlobeSearch: ImageVector by lazy {
         strokeIcon("AiraGlobeSearch") {
             moveTo(12f, 4f)

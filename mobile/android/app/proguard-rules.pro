@@ -1,15 +1,20 @@
-# Keep MediaPipe LiteRT native bindings, Keystore crypto & AIRA classes intact under R8
+# Keep MediaPipe LiteRT native bindings, Vosk/JNA, Keystore crypto & AIRA classes intact under R8
 -keep class com.google.mediapipe.** { *; }
 -keep class com.google.protobuf.** { *; }
+-keep class com.sun.jna.** { *; }
+-keep class * implements com.sun.jna.** { *; }
+-keep class org.vosk.** { *; }
 -keep class androidx.security.crypto.** { *; }
 -keep class com.google.crypto.tink.** { *; }
 -keep class com.aira.mobile.** { *; }
 
-# Ignore optional/compile-time-only references inside Tink, MediaPipe & AutoValue
+# Ignore optional/compile-time-only references inside Tink, MediaPipe, JNA & AutoValue
 -dontwarn com.google.api.client.http.**
 -dontwarn com.google.mediapipe.framework.image.**
 -dontwarn com.google.protobuf.**
 -dontwarn com.google.auto.value.**
+-dontwarn java.awt.**
+-dontwarn com.sun.jna.**
 -dontwarn org.checkerframework.**
 -dontwarn com.google.errorprone.**
 -dontwarn javax.annotation.**

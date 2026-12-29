@@ -43,8 +43,11 @@ sealed interface LocalIntent {
 object LocalIntentRouter {
     private val ACK_RE = Regex("^(ok|okay|k|thanks|thank you|got it|cool|great|alright|sure|fine|yep|yeah)[.!? ]*$", RegexOption.IGNORE_CASE)
     private val STOP_RE = Regex("^(?:stop|shut up|quiet|be quiet|cancel|never mind|nevermind|stop talking|silence please)[.!? ]*$", RegexOption.IGNORE_CASE)
-    private val PREFIX_RE = Regex("^(?:hey\\s+|hi\\s+|hello\\s+|yo\\s+)?(?:aira|ayra)[,:\\s]+", RegexOption.IGNORE_CASE)
-    private val POLITE_RE = Regex("^(?:please|can you|could you|would you|kindly|go ahead and)\\s+", RegexOption.IGNORE_CASE)
+    private val PREFIX_RE = Regex("^(?:hey+\\s+|hi+\\s+|hello+\\s+|yo+\\s+)?(?:aira+|ayra+|ira+)[,:\\s]+", RegexOption.IGNORE_CASE)
+    private val POLITE_RE = Regex("^(?:please|can you|could you|would you|kindly|go ahead and|just)\\s+", RegexOption.IGNORE_CASE)
+    private val DARK_TORCH_ON_RE = Regex(".*\\b(?:it(?:'s| is)\\s+(?:really\\s+|so\\s+|very\\s+)?dark|need\\s+(?:some\\s+)?light|give\\s+me\\s+(?:some\\s+)?light|i\\s+can(?:'t| not)\\s+see|turn\\s+on\\s+(?:the\\s+)?(?:flash|torch|light))\\b.*", RegexOption.IGNORE_CASE)
+    private val DARK_TORCH_OFF_RE = Regex(".*\\b(?:kill\\s+(?:the\\s+)?(?:torch|light|flash)|lights?\\s+out|turn\\s+off\\s+(?:the\\s+)?(?:flash|torch|light)|switch\\s+off\\s+(?:the\\s+)?(?:torch|light|flash))\\b.*", RegexOption.IGNORE_CASE)
+    private val BATTERY_CHAT_RE = Regex(".*\\b(?:how\\s+much\\s+(?:battery|charge|juice)|battery\\s+(?:left|level|percentage|status)|how(?:'s| is)\\s+my\\s+battery)\\b.*", RegexOption.IGNORE_CASE)
     private val ALARM_RE = Regex("^(?:set|add|create)\\s+(?:an?\\s+)?alarm\\s+(?:for|at)\\s+(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?(?:\\s+(?:called|named|for|label)\\s+(.+))?$", RegexOption.IGNORE_CASE)
     private val TIMER_RE = Regex("^(?:set|start)\\s+(?:a\\s+)?timer\\s+(?:for\\s+)?(\\d+)\\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)(?:\\s+(?:called|named|for)\\s+(.+))?$", RegexOption.IGNORE_CASE)
     private val WHATSAPP_RE = Regex("^(?:send|message|wp|whatsapp)(?:\\s+a)?(?:\\s+whatsapp)?(?:\\s+message)?(?:\\s+to)?\\s+(.+?)\\s+(?:saying|that|message|:)\\s+(.+)$", RegexOption.IGNORE_CASE)
@@ -129,16 +132,19 @@ object LocalIntentRouter {
             return LocalIntent.DeviceVitals
         }
 
-        if (low in setOf("flashlight on", "turn on flashlight", "turn on the flashlight", "torch on", "turn on torch", "switch on torch", "turn on light", "light on")) {
+        if (low in setOf("flashlight on", "turn on flashlight", "turn on the flashlight", "torch on", "turn on torch", "switch on torch", "turn on light", "light on") || DARK_TORCH_ON_RE.matches(low)) {
             return LocalIntent.Flashlight(true)
         }
-        if (low in setOf("flashlight off", "turn off flashlight", "turn off the flashlight", "torch off", "turn off torch", "switch off torch", "turn off light", "light off", "kill the light")) {
+        if (low in setOf("flashlight off", "turn off flashlight", "turn off the flashlight", "torch off", "turn off torch", "switch off torch", "turn off light", "light off", "kill the light") || DARK_TORCH_OFF_RE.matches(low)) {
             return LocalIntent.Flashlight(false)
+        }
+        if (BATTERY_CHAT_RE.matches(low)) {
+            return LocalIntent.DeviceVitals
         }
 
         when (low) {
-            "volume up", "turn up volume", "increase volume", "louder", "raise volume" -> return LocalIntent.Volume("up")
-            "volume down", "turn down volume", "decrease volume", "quieter", "lower volume" -> return LocalIntent.Volume("down")
+            "volume up", "turn up volume", "turn it up", "speak louder", "increase volume", "louder", "raise volume" -> return LocalIntent.Volume("up")
+            "volume down", "turn down volume", "turn it down", "too loud", "decrease volume", "quieter", "lower volume" -> return LocalIntent.Volume("down")
             "max volume", "full volume", "volume max" -> return LocalIntent.Volume("max")
             "mute", "mute volume", "silence" -> return LocalIntent.Volume("mute")
             "play", "pause", "play pause", "resume", "play music", "pause music", "stop music" -> return LocalIntent.Media("play_pause")

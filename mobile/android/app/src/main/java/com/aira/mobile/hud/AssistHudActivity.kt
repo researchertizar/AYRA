@@ -3,19 +3,20 @@ package com.aira.mobile.hud
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.speech.RecognizerIntent
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -53,18 +54,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.aira.mobile.AiraOrchestrator
 import com.aira.mobile.AiraRuntime
@@ -72,23 +75,21 @@ import com.aira.mobile.MainActivity
 import com.aira.mobile.ui.AiraColors
 import com.aira.mobile.ui.AiraIcons
 import com.aira.mobile.ui.AiraTheme
-import com.aira.mobile.ui.VoiceReactorCore
-import com.aira.mobile.ui.VoiceUiState
 import com.aira.mobile.ui.airaPressScale
 import com.aira.mobile.voice.SpeechEngine
 import com.aira.mobile.voice.WakeWordService
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlin.math.cos
-import kotlin.math.sin
 
 /**
- * Translucent Siri / Gemini Live / JARVIS holographic floating sheet that summons
- * over ANY app from Power-button Assist, Quick Settings tile, notification, or "Hey AIRA".
- * Works cleanly even without Display Over Other Apps permission.
+ * Windowless, transparent lockscreen & Assist holographic HUD point.
+ * Wakes the display directly over the lockscreen on "Hey AIRA" / "Hey AYRA" / "AIRAaaa"
+ * with zero rectangular window or bottom-sheet chrome.
  */
 class AssistHudActivity : ComponentActivity() {
     private lateinit var orchestrator: AiraOrchestrator
     private lateinit var speech: SpeechEngine
+    private val autoFinishHandler = Handler(Looper.getMainLooper())
     private var pendingVoiceCallback: ((String) -> Unit)? = null
     private var pendingVoiceError: ((String) -> Unit)? = null
 
@@ -111,17 +112,36 @@ class AssistHudActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+
+        // Turn screen on & appear directly over lockscreen for hands-free screen-off wake!
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        } else {
+            @Suppress("DEPRECATION")
+            window.addFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            )
+        }
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
         orchestrator = AiraRuntime.orchestrator(this)
         speech = SpeechEngine(this).apply {
             attachContext(this@AssistHudActivity)
             systemRecognizerLauncher = { intent -> systemVoiceLauncher.launch(intent) }
         }
 
+        val wakeTriggered = intent?.getBooleanExtra(EXTRA_WAKE_TRIGGERED, false) == true
+        val inlineCommand = intent?.getStringExtra(EXTRA_INLINE_COMMAND)?.trim().orEmpty()
+
         setContent {
             AiraTheme {
-                AssistHudScreen(
+                WindowlessAssistHudScreen(
                     orchestrator = orchestrator,
                     speech = speech,
+                    wakeTriggered = wakeTriggered,
+                    inlineCommand = inlineCommand,
                     onRegisterVoiceResult = { ok, err ->
                         pendingVoiceCallback = ok
                         pendingVoiceError = err
@@ -142,30 +162,38 @@ class AssistHudActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         speech.attachContext(this)
-        WakeWordService.sendAction(this, WakeWordService.ACTION_PAUSE_WAKE)
     }
 
     override fun onStop() {
-        if (orchestrator.permissions.wakeWordEnabled) {
+        autoFinishHandler.removeCallbacksAndMessages(null)
+        val shouldResume = try {
+            orchestrator.permissions.wakeWordEnabled
+        } catch (_: Exception) { false }
+        AiraRuntime.audioArbitrator.releaseForegroundCommand(shouldResumeWake = shouldResume)
+        if (shouldResume) {
             WakeWordService.sendAction(this, WakeWordService.ACTION_RESUME_WAKE)
         }
         super.onStop()
     }
 
     override fun onDestroy() {
+        autoFinishHandler.removeCallbacksAndMessages(null)
         speech.destroy()
         super.onDestroy()
     }
 
     companion object {
         const val EXTRA_WAKE_TRIGGERED = "aira_wake_triggered"
+        const val EXTRA_INLINE_COMMAND = "aira_inline_command"
     }
 }
 
 @Composable
-private fun AssistHudScreen(
+private fun WindowlessAssistHudScreen(
     orchestrator: AiraOrchestrator,
     speech: SpeechEngine,
+    wakeTriggered: Boolean,
+    inlineCommand: String,
     onRegisterVoiceResult: (onOk: (String) -> Unit, onErr: (String) -> Unit) -> Unit,
     onOpenFullApp: () -> Unit,
     onDismiss: () -> Unit
@@ -173,40 +201,42 @@ private fun AssistHudScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var voiceState by remember { mutableStateOf(VoiceUiState.STANDBY) }
+    var orbMode by remember { mutableStateOf(HolographicHudOrbView.MODE_LISTENING) }
     var audioLevel by remember { mutableFloatStateOf(0f) }
     var liveTalk by remember { mutableStateOf(false) }
+    var showComposer by remember { mutableStateOf(false) }
     var pendingAutoRelisten by remember { mutableStateOf(false) }
-    var statusLabel by remember { mutableStateOf("Listening…") }
-    var userLine by remember { mutableStateOf("") }
-    var assistantLine by remember { mutableStateOf("Say a command or ask anything…") }
-    var badge by remember { mutableStateOf<String?>(null) }
+    var caption by remember { mutableStateOf("Listening…") }
+    var subCaption by remember { mutableStateOf("") }
     var draft by remember { mutableStateOf("") }
+    var dismissNonce by remember { mutableStateOf(0) }
 
     fun submit(text: String, speakOut: Boolean) {
         val clean = text.trim()
         if (clean.isEmpty()) return
-        userLine = clean
-        voiceState = VoiceUiState.THINKING
-        statusLabel = "Thinking…"
-        badge = null
+        subCaption = clean
+        caption = "Thinking…"
+        orbMode = HolographicHudOrbView.MODE_THINKING
+        audioLevel = 0.35f
         scope.launch {
             val outcome = orchestrator.handlePromptDetailed(clean)
-            assistantLine = outcome.reply
-            badge = outcome.badge
+            caption = outcome.reply
+            subCaption = outcome.badge.orEmpty()
             if (speakOut) {
-                voiceState = VoiceUiState.SPEAKING
-                statusLabel = outcome.badge ?: "Speaking"
+                orbMode = HolographicHudOrbView.MODE_SPEAKING
+                audioLevel = 0.55f
                 speech.speak(outcome.reply) {
-                    voiceState = VoiceUiState.STANDBY
+                    orbMode = HolographicHudOrbView.MODE_STANDBY
                     audioLevel = 0f
-                    statusLabel = "Ready"
-                    if (liveTalk) pendingAutoRelisten = true
+                    if (liveTalk) {
+                        pendingAutoRelisten = true
+                    } else if (wakeTriggered && !showComposer) {
+                        dismissNonce++
+                    }
                 }
             } else {
-                voiceState = VoiceUiState.STANDBY
+                orbMode = HolographicHudOrbView.MODE_STANDBY
                 audioLevel = 0f
-                statusLabel = outcome.badge ?: "Ready"
             }
         }
     }
@@ -214,24 +244,35 @@ private fun AssistHudScreen(
     fun startListen() {
         val onOk: (String) -> Unit = { heard -> submit(heard, speakOut = true) }
         val onErr: (String) -> Unit = { err ->
-            voiceState = VoiceUiState.STANDBY
+            orbMode = HolographicHudOrbView.MODE_STANDBY
             audioLevel = 0f
-            statusLabel = "Ready"
-            assistantLine = err
+            caption = err
+            if (wakeTriggered && !liveTalk && !showComposer) {
+                dismissNonce++
+            }
         }
         onRegisterVoiceResult(onOk, onErr)
-        voiceState = VoiceUiState.LISTENING
-        statusLabel = "Listening…"
+        orbMode = HolographicHudOrbView.MODE_LISTENING
+        caption = "Listening…"
         speech.listenOnce(
             onResult = onOk,
             onError = onErr,
-            onPartial = { partial -> userLine = partial },
+            onPartial = { partial -> caption = partial },
             onRms = { level -> audioLevel = level }
         )
     }
 
     val micPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) startListen() else assistantLine = "Grant Microphone permission to talk with AIRA."
+        if (granted) startListen() else caption = "Grant Microphone permission first."
+    }
+
+    LaunchedEffect(dismissNonce) {
+        if (dismissNonce > 0) {
+            delay(3_200L)
+            if (!liveTalk && !showComposer && orbMode == HolographicHudOrbView.MODE_STANDBY) {
+                onDismiss()
+            }
+        }
     }
 
     LaunchedEffect(pendingAutoRelisten) {
@@ -242,6 +283,10 @@ private fun AssistHudScreen(
     }
 
     LaunchedEffect(Unit) {
+        if (inlineCommand.length >= 3) {
+            submit(inlineCommand, speakOut = true)
+            return@LaunchedEffect
+        }
         val hasMic = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.RECORD_AUDIO
@@ -249,240 +294,213 @@ private fun AssistHudScreen(
         if (hasMic) startListen() else micPerm.launch(Manifest.permission.RECORD_AUDIO)
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        // Tap-outside dismiss backdrop
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = onDismiss
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(
+                        Color(0x18040812),
+                        Color(0x30040812),
+                        Color(0xAA030710)
+                    )
                 )
-        )
+            )
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onDismiss
+            )
+    ) {
+        // Subtle ambient bottom radial aura (no rectangular window!)
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val active = orbMode == HolographicHudOrbView.MODE_LISTENING || orbMode == HolographicHudOrbView.MODE_SPEAKING
+            val alpha = if (active) 0.28f + audioLevel * 0.22f else 0.14f
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(AiraColors.ArcCyan.copy(alpha = alpha), Color.Transparent),
+                    center = Offset(size.width / 2f, size.height * 0.80f),
+                    radius = size.width * 0.85f
+                ),
+                center = Offset(size.width / 2f, size.height * 0.80f),
+                radius = size.width * 0.85f
+            )
+            // Hairline translucent screen-edge halo
+            drawRect(
+                brush = Brush.verticalGradient(
+                    listOf(
+                        AiraColors.ArcCyanBright.copy(alpha = if (active) 0.40f else 0.12f),
+                        Color.Transparent,
+                        AiraColors.ArcCyan.copy(alpha = if (active) 0.50f else 0.16f)
+                    )
+                ),
+                style = Stroke(width = if (active) 6f else 3f)
+            )
+        }
 
-        // Siri / JARVIS luminous perimeter edge aura
-        SiriEdgeGlow(
-            active = voiceState == VoiceUiState.LISTENING || voiceState == VoiceUiState.SPEAKING,
-            thinking = voiceState == VoiceUiState.THINKING,
-            audioLevel = audioLevel
-        )
-
-        // Floating glass bottom sheet (IME-aware!)
+        // Pure windowless floating holographic HUD point + floating borderless caption
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
-                .padding(horizontal = 10.dp, vertical = 10.dp)
-                .clip(RoundedCornerShape(28.dp))
-                .background(Color(0xF5080D16))
-                .border(1.2.dp, AiraColors.ArcCyan.copy(alpha = 0.5f), RoundedCornerShape(28.dp))
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(horizontal = 24.dp, vertical = 22.dp)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {}
+                ),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Drag handle
-            Box(
-                modifier = Modifier
-                    .align(Alignment.CenterHorizontally)
-                    .width(40.dp)
-                    .height(4.dp)
-                    .clip(RoundedCornerShape(99.dp))
-                    .background(Color.White.copy(alpha = 0.2f))
+            if (subCaption.isNotBlank()) {
+                Text(
+                    text = subCaption,
+                    color = AiraColors.ArcCyanBright,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = TextStyle(shadow = Shadow(Color.Black, Offset(0f, 2f), 10f))
+                )
+            }
+
+            Text(
+                text = caption,
+                color = AiraColors.InkPrimary,
+                fontSize = 15.sp,
+                lineHeight = 21.sp,
+                textAlign = TextAlign.Center,
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis,
+                style = TextStyle(shadow = Shadow(Color.Black, Offset(0f, 3f), 14f)),
+                modifier = Modifier.padding(horizontal = 12.dp)
             )
 
-            // Header row
+            Box(
+                modifier = Modifier
+                    .size(196.dp)
+                    .airaPressScale(0.92f) {
+                        when (orbMode) {
+                            HolographicHudOrbView.MODE_SPEAKING -> {
+                                speech.stopSpeaking()
+                                orbMode = HolographicHudOrbView.MODE_STANDBY
+                                caption = "Interrupted"
+                            }
+                            HolographicHudOrbView.MODE_LISTENING -> {
+                                speech.cancelListening()
+                                orbMode = HolographicHudOrbView.MODE_STANDBY
+                                caption = "Tap to speak"
+                            }
+                            HolographicHudOrbView.MODE_THINKING -> Unit
+                            else -> startListen()
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                AndroidView(
+                    factory = { ctx -> HolographicHudOrbView(ctx) },
+                    update = { view ->
+                        view.setMode(orbMode)
+                        view.setAmplitude(audioLevel)
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+
+            // Optional floating text bar ONLY when user taps the tiny Keyboard icon
+            AnimatedVisibility(visible = showComposer, enter = fadeIn(), exit = fadeOut()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(99.dp))
+                        .background(Color(0xB80A111D))
+                        .border(1.dp, AiraColors.ArcCyan.copy(alpha = 0.45f), RoundedCornerShape(99.dp))
+                        .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        if (draft.isEmpty()) {
+                            Text("Type a command…", color = AiraColors.InkMuted, fontSize = 13.sp)
+                        }
+                        BasicTextField(
+                            value = draft,
+                            onValueChange = { draft = it },
+                            textStyle = TextStyle(color = AiraColors.InkPrimary, fontSize = 13.sp),
+                            singleLine = true,
+                            cursorBrush = SolidColor(AiraColors.ArcCyan),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(if (draft.isNotBlank()) AiraColors.ArcCyan else Color.Transparent)
+                            .airaPressScale(0.9f, enabled = draft.isNotBlank()) {
+                                val txt = draft
+                                draft = ""
+                                submit(txt, speakOut = true)
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            AiraIcons.Send,
+                            contentDescription = "Send",
+                            tint = if (draft.isNotBlank()) AiraColors.ObsidianVoid else AiraColors.InkMuted,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+            }
+
+            // Whisper-light minimal floating controls beneath the orb
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("AIRA", color = AiraColors.InkPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                    Text(statusLabel, color = AiraColors.ArcCyanBright, fontSize = 11.sp)
-                }
-                HudChip(
-                    label = if (liveTalk) "Live On" else "Live",
+                MinimalHudGlyph(
+                    label = if (liveTalk) "Live •" else "Live",
                     active = liveTalk,
                     activeColor = AiraColors.EmeraldOk
                 ) {
                     liveTalk = !liveTalk
-                    if (liveTalk && voiceState == VoiceUiState.STANDBY) startListen()
+                    if (liveTalk && orbMode == HolographicHudOrbView.MODE_STANDBY) startListen()
                 }
-                Spacer(modifier = Modifier.width(6.dp))
-                HudChip("Full App", active = false, activeColor = AiraColors.ArcCyan, onClick = onOpenFullApp)
-                Spacer(modifier = Modifier.width(6.dp))
                 Box(
                     modifier = Modifier
-                        .size(30.dp)
+                        .size(34.dp)
                         .clip(CircleShape)
-                        .background(AiraColors.SlateElevated)
+                        .background(if (showComposer) AiraColors.ArcCyan.copy(alpha = 0.2f) else Color(0x550B1220))
+                        .airaPressScale(0.9f) { showComposer = !showComposer },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        AiraIcons.Keyboard,
+                        contentDescription = "Keyboard",
+                        tint = if (showComposer) AiraColors.ArcCyanBright else AiraColors.InkSecondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+                MinimalHudGlyph("App", active = false, activeColor = AiraColors.ArcCyan, onClick = onOpenFullApp)
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(Color(0x550B1220))
                         .airaPressScale(0.9f, onClick = onDismiss),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(AiraIcons.Close, contentDescription = "Close", tint = AiraColors.InkSecondary, modifier = Modifier.size(14.dp))
                 }
             }
-
-            // Compact reactive orb + transcript
-            VoiceReactorCore(
-                state = voiceState,
-                audioLevel = audioLevel,
-                liveMode = liveTalk,
-                subtitle = userLine,
-                onTap = {
-                    when (voiceState) {
-                        VoiceUiState.SPEAKING -> {
-                            speech.stopSpeaking()
-                            voiceState = VoiceUiState.STANDBY
-                            statusLabel = "Interrupted"
-                        }
-                        VoiceUiState.LISTENING -> {
-                            speech.cancelListening()
-                            voiceState = VoiceUiState.STANDBY
-                            statusLabel = "Ready"
-                        }
-                        VoiceUiState.THINKING -> Unit
-                        VoiceUiState.STANDBY -> startListen()
-                    }
-                }
-            )
-
-            // Response card
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(AiraColors.SlateSurface)
-                    .border(1.dp, AiraColors.GlassBorder, RoundedCornerShape(16.dp))
-                    .padding(horizontal = 13.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                if (!badge.isNullOrBlank()) {
-                    Text(
-                        text = badge!!,
-                        color = AiraColors.EmeraldOk,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                Text(
-                    text = assistantLine,
-                    color = AiraColors.InkPrimary,
-                    fontSize = 14.sp,
-                    lineHeight = 20.sp,
-                    maxLines = 4,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            // Quick inline action row
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                HudChip("Read Screen", active = false, activeColor = AiraColors.ArcCyan) {
-                    submit("what's on my screen?", speakOut = true)
-                }
-                HudChip("Torch", active = orchestrator.executor.isTorchOn, activeColor = AiraColors.ArcCyan) {
-                    val on = !orchestrator.executor.isTorchOn
-                    submit(if (on) "turn on flashlight" else "turn off flashlight", speakOut = true)
-                }
-                HudChip("Listen", active = voiceState == VoiceUiState.LISTENING, activeColor = AiraColors.ArcCyanBright) {
-                    startListen()
-                }
-            }
-
-            // Inline text composer
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(22.dp))
-                    .background(AiraColors.SlateElevated)
-                    .border(1.dp, AiraColors.GlassBorder, RoundedCornerShape(22.dp))
-                    .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(modifier = Modifier.weight(1f)) {
-                    if (draft.isEmpty()) {
-                        Text("Type instead…", color = AiraColors.InkMuted, fontSize = 13.sp)
-                    }
-                    BasicTextField(
-                        value = draft,
-                        onValueChange = { draft = it },
-                        textStyle = TextStyle(color = AiraColors.InkPrimary, fontSize = 13.sp),
-                        singleLine = true,
-                        cursorBrush = SolidColor(AiraColors.ArcCyan),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .size(32.dp)
-                        .clip(CircleShape)
-                        .background(if (draft.isNotBlank()) AiraColors.ArcCyan else AiraColors.SlateSurface)
-                        .airaPressScale(0.92f, enabled = draft.isNotBlank()) {
-                            val txt = draft
-                            draft = ""
-                            submit(txt, speakOut = false)
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        AiraIcons.Send,
-                        contentDescription = "Send",
-                        tint = if (draft.isNotBlank()) AiraColors.ObsidianVoid else AiraColors.InkMuted,
-                        modifier = Modifier.size(15.dp)
-                    )
-                }
-            }
+            Spacer(modifier = Modifier.height(2.dp))
         }
     }
 }
 
 @Composable
-private fun SiriEdgeGlow(active: Boolean, thinking: Boolean, audioLevel: Float) {
-    val inf = rememberInfiniteTransition(label = "edge_glow")
-    val angle by inf.animateFloat(
-        initialValue = 0f,
-        targetValue = 6.28318f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(if (thinking) 1800 else 3800, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "edge_angle"
-    )
-    Canvas(modifier = Modifier.fillMaxSize()) {
-        val alpha = when {
-            active -> 0.52f + audioLevel * 0.35f
-            thinking -> 0.45f
-            else -> 0.22f
-        }
-        val strokeW = if (active) 10f + audioLevel * 8f else 6f
-        val start = Offset(
-            size.width * (0.5f + 0.5f * cos(angle)),
-            size.height * (0.5f + 0.5f * sin(angle))
-        )
-        val end = Offset(size.width - start.x, size.height - start.y)
-        drawRoundRect(
-            brush = Brush.linearGradient(
-                colors = listOf(
-                    AiraColors.ArcCyanBright.copy(alpha = alpha),
-                    AiraColors.PlasmaIndigo.copy(alpha = alpha * 0.9f),
-                    AiraColors.EmeraldOk.copy(alpha = alpha * 0.65f),
-                    AiraColors.ArcCyan.copy(alpha = alpha)
-                ),
-                start = start,
-                end = end
-            ),
-            cornerRadius = CornerRadius(48f, 48f),
-            style = Stroke(width = strokeW)
-        )
-    }
-}
-
-@Composable
-private fun HudChip(
+private fun MinimalHudGlyph(
     label: String,
     active: Boolean,
     activeColor: Color,
@@ -491,14 +509,14 @@ private fun HudChip(
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(99.dp))
-            .background(if (active) activeColor.copy(alpha = 0.16f) else AiraColors.SlateElevated)
-            .border(1.dp, if (active) activeColor.copy(alpha = 0.65f) else AiraColors.GlassBorder, RoundedCornerShape(99.dp))
-            .airaPressScale(0.94f, onClick = onClick)
-            .padding(horizontal = 11.dp, vertical = 6.dp)
+            .background(if (active) activeColor.copy(alpha = 0.20f) else Color(0x550B1220))
+            .border(1.dp, if (active) activeColor.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.14f), RoundedCornerShape(99.dp))
+            .airaPressScale(0.92f, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 7.dp)
     ) {
         Text(
             text = label,
-            color = if (active) activeColor else AiraColors.InkSecondary,
+            color = if (active) activeColor else AiraColors.InkPrimary.copy(alpha = 0.85f),
             fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold
         )

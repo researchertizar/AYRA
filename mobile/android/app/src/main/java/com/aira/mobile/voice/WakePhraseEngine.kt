@@ -210,7 +210,7 @@ object WakePhraseEngine {
      */
     fun matchesDefaultCadence(samples: ShortArray): Boolean {
         val durationMs = (samples.size * 1000) / SAMPLE_RATE
-        if (durationMs !in 420..1450) return false
+        if (durationMs !in 380..2600) return false
         val frameSamples = 320 // 20 ms
         val nFrames = samples.size / frameSamples
         if (nFrames < 18) return false

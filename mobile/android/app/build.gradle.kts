@@ -12,8 +12,8 @@ android {
         applicationId = "com.aira.mobile"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 4
+        versionName = "4.0.0"
 
         ndk {
             // Optimized for Realme 13 5G (MediaTek Dimensity 6300 ARM64)
@@ -75,8 +75,11 @@ dependencies {
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
-    // On-device LiteRT / MediaPipe LLM inference (GPU/OpenCL + CPU fallback)
-    implementation("com.google.mediapipe:tasks-genai:0.10.22")
+    // On-device LiteRT / MediaPipe LLM inference (GPU/OpenCL + new LiteRT CPU path)
+    implementation("com.google.mediapipe:tasks-genai:0.10.27")
+
+    // Offline phonetic keyword spotting ("Hey AIRA" / "Hey AYRA" / "AIRAaaa") & offline STT
+    implementation("com.alphacephei:vosk-android:0.3.75")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlin:kotlin-test:2.0.21")

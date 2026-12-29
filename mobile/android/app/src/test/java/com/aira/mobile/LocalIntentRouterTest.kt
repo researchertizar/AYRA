@@ -62,6 +62,16 @@ class LocalIntentRouterTest {
     }
 
     @Test
+    fun routesNaturalConversationalPhrasing() {
+        assertEquals(LocalIntent.Flashlight(true), LocalIntentRouter.route("hey airaaa it's really dark in here"))
+        assertEquals(LocalIntent.Flashlight(true), LocalIntentRouter.route("give me some light"))
+        assertEquals(LocalIntent.Flashlight(false), LocalIntentRouter.route("kill the torch"))
+        assertEquals(LocalIntent.DeviceVitals, LocalIntentRouter.route("how much battery is left?"))
+        assertEquals(LocalIntent.Volume("up"), LocalIntentRouter.route("turn it up"))
+        assertEquals(LocalIntent.Volume("down"), LocalIntentRouter.route("too loud"))
+    }
+
+    @Test
     fun routesAppsAliasesWebAndAccessibility() {
         assertEquals(LocalIntent.OpenApp("YouTube"), LocalIntentRouter.route("open yt"))
         assertEquals(LocalIntent.OpenApp("Instagram"), LocalIntentRouter.route("open insta"))

@@ -11,6 +11,15 @@ import android.util.Base64
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.aira.mobile.AiraRuntime
+import com.aira.mobile.voice.WakeWordService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
 import java.util.ArrayDeque
 import kotlin.math.roundToInt
@@ -58,10 +67,20 @@ data class ScreenSnapshot(
  * and on-demand in-memory screenshots.
  */
 class AiraAccessibilityService : AccessibilityService() {
+    private val watchdogScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        try {
+            AiraRuntime.logger(this).i("SERVICE", "AiraAccessibilityService connected — 24/7 watchdog active")
+        } catch (_: Exception) {}
+        watchdogScope.launch {
+            while (isActive) {
+                WakeWordService.ensureRunningIfEnabled(this@AiraAccessibilityService, "a11y_watchdog")
+                delay(30_000L)
+            }
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -73,6 +92,7 @@ class AiraAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        watchdogScope.cancel()
         if (instance === this) instance = null
         super.onDestroy()
     }

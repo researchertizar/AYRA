@@ -3,6 +3,7 @@ package com.aira.mobile
 import android.Manifest
 import android.app.ActivityManager
 import android.content.ComponentCallbacks2
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -104,9 +105,11 @@ import com.aira.mobile.memory.ChatEntry
 import com.aira.mobile.ui.AiraColors
 import com.aira.mobile.ui.AiraIcons
 import com.aira.mobile.ui.AiraTheme
+import com.aira.mobile.ui.HistoryAndLogsScreen
 import com.aira.mobile.ui.VoiceReactorCore
 import com.aira.mobile.ui.VoiceUiState
 import com.aira.mobile.ui.airaPressScale
+import com.aira.mobile.voice.OfflineVoiceState
 import com.aira.mobile.voice.SpeechEngine
 import com.aira.mobile.voice.WakePhraseEngine
 import com.aira.mobile.voice.WakeTemplateStore
@@ -151,6 +154,10 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             attachContext(this@MainActivity)
             systemRecognizerLauncher = { intent -> systemVoiceLauncher.launch(intent) }
         }
+        if (orchestrator.permissions.wakeWordEnabled) {
+            AiraRuntime.offlineSpeech(this).ensureVoicePackAsync()
+            WakeWordService.ensureRunningIfEnabled(this, "app_launch")
+        }
 
         if (shouldAutoListen(intent)) {
             autoListenSignal.intValue++
@@ -181,11 +188,14 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     override fun onResume() {
         super.onResume()
         speech.attachContext(this)
-        WakeWordService.sendAction(this, WakeWordService.ACTION_PAUSE_WAKE)
     }
 
     override fun onStop() {
-        if (orchestrator.permissions.wakeWordEnabled) {
+        val shouldResume = try {
+            orchestrator.permissions.wakeWordEnabled
+        } catch (_: Exception) { false }
+        AiraRuntime.audioArbitrator.releaseForegroundCommand(shouldResumeWake = shouldResume)
+        if (shouldResume) {
             WakeWordService.sendAction(this, WakeWordService.ACTION_RESUME_WAKE)
         }
         super.onStop()
@@ -225,6 +235,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
 private enum class AiraTab(val label: String, val icon: ImageVector) {
     AIRA("AIRA", AiraIcons.Waveform),
     BRAIN("Brain", AiraIcons.CpuBrain),
+    LOGS("Logs", AiraIcons.HistoryLog),
     CONTROL("Control", AiraIcons.ShieldSystem)
 }
 
@@ -270,6 +281,9 @@ private fun AiraApp(
                 AiraTab.BRAIN -> BrainStudioScreen(
                     orchestrator = orchestrator,
                     transfers = transfers
+                )
+                AiraTab.LOGS -> HistoryAndLogsScreen(
+                    orchestrator = orchestrator
                 )
                 AiraTab.CONTROL -> ControlCenterScreen(
                     orchestrator = orchestrator,
@@ -952,7 +966,11 @@ private fun BrainStudioScreen(
                 }
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = if (orchestrator.llm.isLoaded) "Loaded: ${orchestrator.llm.activeModelName}" else "Standby: 0 MB LLM RAM",
+                        text = if (orchestrator.llm.isLoaded) {
+                            "Loaded: ${orchestrator.llm.activeModelName} (${orchestrator.llm.activeBackend})"
+                        } else {
+                            "Standby: 0 MB LLM RAM · Auto LiteRT GPU → CPU"
+                        },
                         color = if (orchestrator.llm.isLoaded) AiraColors.EmeraldOk else AiraColors.InkSecondary,
                         fontSize = 12.sp,
                         modifier = Modifier.weight(1f)
@@ -1208,6 +1226,8 @@ private fun ControlCenterScreen(
         Settings.Secure.getString(context.contentResolver, "assistant").orEmpty().contains(context.packageName)
     }
     var wakeOn by remember(refreshTick) { mutableStateOf(WakeWordService.isRunning) }
+    val offlineSpeech = remember { AiraRuntime.offlineSpeech(context) }
+    val offlineState by offlineSpeech.state.collectAsState()
     var sensitivity by remember { mutableStateOf(orchestrator.permissions.wakeSensitivity) }
     var enrolledCount by remember(refreshTick) {
         mutableIntStateOf(WakeTemplateStore.loadTemplates(WakeTemplateStore.fileIn(context.filesDir)).size)
@@ -1249,13 +1269,66 @@ private fun ControlCenterScreen(
 
         // Hands-free "Hey AIRA" Wake Word Card
         item {
-            SectionCard(title = "\"Hey AIRA\" Background Wake") {
+            SectionCard(title = "24/7 \"Hey AIRA / Hey AYRA\" Wake") {
+                // Offline phonetic engine status & 1-tap 39 MB download
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(AiraColors.SlateElevated)
+                        .border(
+                            1.dp,
+                            if (offlineState is OfflineVoiceState.Ready) AiraColors.EmeraldOk.copy(alpha = 0.45f) else AiraColors.ArcCyan.copy(alpha = 0.4f),
+                            RoundedCornerShape(12.dp)
+                        )
+                        .padding(11.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    when (val vst = offlineState) {
+                        OfflineVoiceState.Ready -> {
+                            Text("Offline Phonetic Engine Ready", color = AiraColors.EmeraldOk, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "Works 100% offline, screen off & locked. Responds to \"Hey AIRA\", \"Hey AYRA\", \"AIRAaaa\", \"AYRAaaa\".",
+                                color = AiraColors.InkSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                        is OfflineVoiceState.Downloading -> {
+                            Text("Setting up offline voice (${vst.detail})…", color = AiraColors.ArcCyanBright, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            LinearProgressIndicator(
+                                progress = { vst.progress },
+                                color = AiraColors.ArcCyan,
+                                trackColor = AiraColors.SlateSurface,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        is OfflineVoiceState.Error -> {
+                            Text(vst.message, color = AiraColors.CoralAlert, fontSize = 11.5.sp)
+                            HeaderPill("Retry 39 MB Pack", active = true, activeColor = AiraColors.ArcCyan) {
+                                offlineSpeech.ensureVoicePackAsync()
+                            }
+                        }
+                        OfflineVoiceState.NotInstalled -> {
+                            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Offline Voice Pack (39 MB)", color = AiraColors.InkPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                                    Text("One-time download for zero-internet wake & voice commands.", color = AiraColors.InkSecondary, fontSize = 11.sp)
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                HeaderPill("Download", active = true, activeColor = AiraColors.ArcCyan) {
+                                    offlineSpeech.ensureVoicePackAsync()
+                                }
+                            }
+                        }
+                    }
+                }
+
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Wake AIRA by voice", color = AiraColors.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        Text("Always-on 24/7 voice wake", color = AiraColors.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                         Text(
-                            if (enrolledCount > 0) "Trained with $enrolledCount personal voice samples (0 beeps)."
-                            else "Train 3 samples below for accurate personal wake.",
+                            if (wakeOn) "Active even with screen off, app closed & offline."
+                            else "Toggle on for hands-free holographic HUD wake.",
                             color = AiraColors.InkSecondary,
                             fontSize = 12.sp
                         )
@@ -1270,8 +1343,14 @@ private fun ControlCenterScreen(
                                     return@Switch
                                 }
                                 orchestrator.permissions.wakeWordEnabled = true
-                                ContextCompat.startForegroundService(context, Intent(context, WakeWordService::class.java))
-                                wakeOn = true
+                                offlineSpeech.ensureVoicePackAsync()
+                                try {
+                                    ContextCompat.startForegroundService(context, Intent(context, WakeWordService::class.java))
+                                    wakeOn = true
+                                } catch (exc: Throwable) {
+                                    orchestrator.logger.e("WAKE", "Failed to start WakeWordService", exc)
+                                    Toast.makeText(context, "Couldn't start wake service: ${exc.message}", Toast.LENGTH_SHORT).show()
+                                }
                             } else {
                                 orchestrator.permissions.wakeWordEnabled = false
                                 context.stopService(Intent(context, WakeWordService::class.java))
@@ -1301,7 +1380,7 @@ private fun ControlCenterScreen(
                                 return@Button
                             }
                             scope.launch {
-                                WakeWordService.sendAction(context, WakeWordService.ACTION_PAUSE_WAKE)
+                                AiraRuntime.audioArbitrator.acquireForForegroundCommand(800L)
                                 val collected = mutableListOf<Array<FloatArray>>()
                                 try {
                                     for (idx in 1..3) {
@@ -1326,6 +1405,7 @@ private fun ControlCenterScreen(
                                 } finally {
                                     trainingStep = 0
                                     trainLevel = 0f
+                                    AiraRuntime.audioArbitrator.releaseForegroundCommand(orchestrator.permissions.wakeWordEnabled)
                                     if (orchestrator.permissions.wakeWordEnabled) {
                                         WakeWordService.sendAction(context, WakeWordService.ACTION_RESUME_WAKE)
                                     }
@@ -1377,13 +1457,16 @@ private fun ControlCenterScreen(
                 SetupRow("Restricted Settings", "Android 16: App Info → ⋮ → Allow restricted settings", hasA11y, "App Info") {
                     openAppInfo(context, context.packageName)
                 }
+                SetupRow("Realme Auto-Launch", "Lets AIRA auto-start after phone restart & swipe-close", false, "Open") {
+                    openRealmeAutoStart(context)
+                }
                 SetupRow("Battery Unrestricted", "Stops Realme UI killing wake service", ignoringBattery, if (ignoringBattery) "Ready" else "Open") {
                     openSettingsSafely(
                         context,
                         Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).setData(Uri.parse("package:${context.packageName}"))
                     )
                 }
-                SetupRow("Display Over Apps", "Optional legacy floating overlay", hasOverlay, if (hasOverlay) "Ready" else "Open") {
+                SetupRow("Display Over Apps", "Windowless holographic HUD over any app", hasOverlay, if (hasOverlay) "Ready" else "Enable") {
                     openSettingsSafely(
                         context,
                         Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).setData(Uri.parse("package:${context.packageName}"))
@@ -1567,6 +1650,24 @@ private fun SetupRow(
         Spacer(modifier = Modifier.width(8.dp))
         HeaderPill(buttonLabel, active = active, activeColor = AiraColors.EmeraldOk, onClick = onClick)
     }
+}
+
+private fun openRealmeAutoStart(context: Context) {
+    val candidates = listOf(
+        ComponentName("com.oplus.safecenter", "com.oplus.safecenter.permission.startup.StartupAppListActivity"),
+        ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"),
+        ComponentName("com.coloros.safecenter", "com.coloros.safecenter.startupapp.StartupAppListActivity"),
+        ComponentName("com.oplus.safecenter", "com.oplus.safecenter.startupapp.StartupAppListActivity"),
+        ComponentName("com.coloros.oppoguardelf", "com.coloros.powermanager.fuelgaue.PowerUsageModelActivity")
+    )
+    for (comp in candidates) {
+        try {
+            val intent = Intent().setComponent(comp).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+            return
+        } catch (_: Exception) {}
+    }
+    openAppInfo(context, context.packageName)
 }
 
 private fun openAppInfo(context: Context, packageName: String) {

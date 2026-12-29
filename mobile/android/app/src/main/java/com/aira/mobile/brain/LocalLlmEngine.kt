@@ -3,6 +3,7 @@ package com.aira.mobile.brain
 import android.content.Context
 import android.os.Build
 import android.os.PowerManager
+import com.aira.mobile.diagnostics.AiraLogger
 import com.google.mediapipe.tasks.genai.llminference.LlmInference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,13 +19,16 @@ import java.util.Locale
 
 /**
  * Tier 2 on-device LiteRT / MediaPipe LLM engine tuned for Realme 13 5G (8 GB RAM).
- * - Lazy-loaded only when needed (0 MB RAM in standby)
- * - Auto-unloaded after 90 seconds of inactivity
- * - Immediately released on TRIM_MEMORY pressure
- * - Thermal-throttled if device reaches THERMAL_STATUS_SEVERE
- * - Supports agentic tool-calling prompt + conversation history + memory notes + benchmarking
+ * - Explicit PreferredBackend: tries LiteRT GPU (Mali-G57 OpenCL) first, automatically
+ *   falling back to LiteRT CPU (new XNNPACK path, fixing RET_CHECK prefill_input_names error).
+ * - Proper ChatML prompt wrapping for Qwen2.5, SmolLM, and DeepSeek models.
+ * - Lazy-loaded only when needed (0 MB RAM in standby), auto-unloaded after 90s idle,
+ *   immediately released on TRIM_MEMORY pressure.
  */
-class LocalLlmEngine(private val context: Context) {
+class LocalLlmEngine(
+    private val context: Context,
+    private val logger: AiraLogger? = null
+) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutex = Mutex()
 
@@ -33,6 +37,10 @@ class LocalLlmEngine(private val context: Context) {
 
     @Volatile
     private var loadedModelPath: String? = null
+
+    @Volatile
+    var activeBackend: String = "Standby"
+        private set
 
     private var idleUnloadJob: Job? = null
 
@@ -50,11 +58,10 @@ class LocalLlmEngine(private val context: Context) {
         val valid = mutableListOf<File>()
         for (f in files) {
             if (!f.isFile) continue
-            val ext = f.extension.lowercase()
+            val ext = f.extension.lowercase(Locale.US)
             if (ext == "tmp" || ext == "part") continue
             if (ext == "task" || ext == "bin") {
                 if (f.length() < 64L * 1024L) {
-                    // Clean up leftover 0-byte / severely truncated files from earlier interrupted imports.
                     try { f.delete() } catch (_: Exception) {}
                 } else if (f.length() >= 1_048_576L) {
                     valid.add(f)
@@ -70,16 +77,46 @@ class LocalLlmEngine(private val context: Context) {
         return pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
     }
 
+    private fun createWithBackend(target: File, backend: LlmInference.Backend): LlmInference {
+        val options = LlmInference.LlmInferenceOptions.builder()
+            .setModelPath(target.absolutePath)
+            .setMaxTokens(512)
+            .setPreferredBackend(backend)
+            .build()
+        return LlmInference.createFromOptions(context, options)
+    }
+
     private fun ensureLoadedLocked(target: File) {
-        if (inference == null || loadedModelPath != target.absolutePath) {
-            releaseLocked()
-            val options = LlmInference.LlmInferenceOptions.builder()
-                .setModelPath(target.absolutePath)
-                .setMaxTokens(512)
-                .build()
-            inference = LlmInference.createFromOptions(context, options)
-            loadedModelPath = target.absolutePath
+        if (inference != null && loadedModelPath == target.absolutePath) return
+        releaseLocked()
+
+        val startMs = System.currentTimeMillis()
+        // Try Mali-G57 OpenCL GPU path first for 2-3x faster token throughput; fall back to new LiteRT CPU path.
+        val engine: LlmInference = try {
+            logger?.i("LLM", "Loading ${target.name} with LiteRT GPU backend…")
+            createWithBackend(target, LlmInference.Backend.GPU).also {
+                activeBackend = "LiteRT GPU"
+            }
+        } catch (gpuErr: Throwable) {
+            logger?.w(
+                "LLM",
+                "GPU backend unavailable for ${target.name} (${gpuErr.message?.take(140)}), falling back to LiteRT CPU"
+            )
+            try {
+                createWithBackend(target, LlmInference.Backend.CPU).also {
+                    activeBackend = "LiteRT CPU"
+                }
+            } catch (cpuErr: Throwable) {
+                activeBackend = "Error"
+                logger?.e("LLM", "Failed to load ${target.name} on LiteRT CPU", cpuErr)
+                throw cpuErr
+            }
         }
+
+        inference = engine
+        loadedModelPath = target.absolutePath
+        val elapsedMs = System.currentTimeMillis() - startMs
+        logger?.i("LLM", "Ready: ${target.name} on $activeBackend in ${elapsedMs}ms")
     }
 
     suspend fun generate(
@@ -89,24 +126,28 @@ class LocalLlmEngine(private val context: Context) {
         contextSnippet: String = ""
     ): String = withContext(Dispatchers.IO) {
         if (isThermallyThrottled()) {
+            logger?.w("LLM", "Skipped LLM generation due to THERMAL_STATUS_SEVERE")
             return@withContext "Phone is running warm right now — using fast local commands until it cools down."
         }
         val target = modelFile?.takeIf { it.exists() } ?: installedModels().firstOrNull()
-            ?: return@withContext "No local model installed yet. Open Models tab to download SmolLM (159 MB) or Qwen2.5 1.5B in one tap."
+            ?: return@withContext "No local model installed yet. Open Brain tab to download SmolLM (159 MB) or Qwen2.5 1.5B in one tap."
 
         mutex.withLock {
             ensureLoadedLocked(target)
             scheduleIdleUnloadLocked()
-            val fullPrompt = buildString {
-                append(systemPrompt.trim()).append("\n\n")
-                if (contextSnippet.isNotBlank()) {
-                    append(contextSnippet.trim()).append("\n\n")
-                }
-                append("User: ").append(prompt.trim()).append("\nAIRA:")
-            }
-            val raw = inference?.generateResponse(fullPrompt)?.trim().orEmpty()
+            val formatted = ChatPromptFormatter.format(
+                modelFileName = target.name,
+                systemPrompt = systemPrompt,
+                contextSnippet = contextSnippet,
+                userPrompt = prompt
+            )
+            val genStart = System.currentTimeMillis()
+            val raw = inference?.generateResponse(formatted).orEmpty()
+            val clean = ChatPromptFormatter.stripSpecialTokens(raw)
+            val genMs = System.currentTimeMillis() - genStart
+            logger?.i("LLM", "Generated ${clean.length} chars on $activeBackend in ${genMs}ms")
             scheduleIdleUnloadLocked()
-            if (raw.isEmpty()) "I didn't get a response from the local model. Try rephrasing." else raw
+            if (clean.isEmpty()) "I didn't get a response from the local model. Try rephrasing." else clean
         }
     }
 
@@ -117,21 +158,29 @@ class LocalLlmEngine(private val context: Context) {
             ensureLoadedLocked(modelFile)
             val loadSec = (System.currentTimeMillis() - loadStart) / 1000.0
 
+            val formatted = ChatPromptFormatter.format(
+                modelFileName = modelFile.name,
+                systemPrompt = "You are AIRA, a concise personal assistant on Android.",
+                contextSnippet = "",
+                userPrompt = "Reply in one short sentence confirming you are ready."
+            )
             val genStart = System.currentTimeMillis()
-            val output = inference?.generateResponse(
-                "Reply in exactly one short sentence confirming AIRA is ready on Android."
-            )?.trim().orEmpty()
+            val raw = inference?.generateResponse(formatted).orEmpty()
+            val output = ChatPromptFormatter.stripSpecialTokens(raw)
             val genMs = (System.currentTimeMillis() - genStart).coerceAtLeast(1L)
             val approxTokens = (output.split(Regex("\\s+")).size * 1.3).coerceAtLeast(1.0)
             val tokPerSec = approxTokens / (genMs / 1000.0)
             scheduleIdleUnloadLocked()
-            String.format(
+            val summary = String.format(
                 Locale.getDefault(),
-                "Loaded in %.1fs · %.1f tok/s · \"%s\"",
+                "%s · Loaded in %.1fs · %.1f tok/s · \"%s\"",
+                activeBackend,
                 loadSec,
                 tokPerSec,
-                output.take(72)
+                output.take(64)
             )
+            logger?.i("LLM", "Benchmark ${modelFile.name}: $summary")
+            summary
         }
     }
 
@@ -166,6 +215,7 @@ class LocalLlmEngine(private val context: Context) {
         } finally {
             inference = null
             loadedModelPath = null
+            activeBackend = "Standby"
         }
     }
 
