@@ -138,7 +138,7 @@ class AiraOrchestrator(private val context: Context) {
             }
             val b64 = captured.first
             if (b64 != null) {
-                return try {
+                val cloudOutcome: ActionOutcome? = try {
                     val promptText = buildString {
                         append(question.ifBlank { "Briefly describe what is on my screen." })
                         if (uiText.isNotBlank()) {
@@ -155,8 +155,9 @@ class AiraOrchestrator(private val context: Context) {
                     )
                     ActionOutcome(answer, "VISION AI")
                 } catch (_: Throwable) {
-                    // Gracefully fall back to offline UI tree summary
+                    null
                 }
+                if (cloudOutcome != null) return cloudOutcome
             }
         }
 
