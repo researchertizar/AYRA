@@ -13,6 +13,8 @@ import com.aira.mobile.actions.AndroidActionExecutor
 import com.aira.mobile.actions.PermissionStore
 import com.aira.mobile.brain.AgentActionParser
 import com.aira.mobile.brain.CloudFallbackClient
+import com.aira.mobile.brain.ConversationContextSnapshot
+import com.aira.mobile.brain.ConversationContextTracker
 import com.aira.mobile.brain.LocalIntent
 import com.aira.mobile.brain.LocalIntentRouter
 import com.aira.mobile.brain.LocalLlmEngine
@@ -41,13 +43,23 @@ class AiraOrchestrator(
 ) {
     val permissions = PermissionStore(context)
     val database = AiraDatabase(context)
-    val llm = LocalLlmEngine(context, logger)
+    val llm = LocalLlmEngine(context, logger).apply {
+        preferredBackend = permissions.preferredLlmBackend
+    }
     val executor = AndroidActionExecutor(context, permissions, database)
+    val contextTracker = ConversationContextTracker()
     private val _messageVersion = MutableStateFlow(0L)
     val messageVersion: StateFlow<Long> = _messageVersion.asStateFlow()
 
+    fun currentContextSnapshot(): ConversationContextSnapshot =
+        contextTracker.snapshot(
+            creatorName = permissions.userName,
+            hardwareTorchOn = executor.isTorchOn
+        )
+
     fun clearChatHistory() {
         database.clearMessages()
+        contextTracker.reset()
         _messageVersion.value = _messageVersion.value + 1L
         logger.i("CHAT", "Cleared chat history")
     }
@@ -61,15 +73,18 @@ class AiraOrchestrator(
         logger.i("CHAT", "User: \"${prompt.take(120)}\"")
         database.addMessage("user", prompt)
 
-        val intent = LocalIntentRouter.route(prompt)
+        val ctxSnap = currentContextSnapshot()
+        val intent = LocalIntentRouter.route(prompt, ctxSnap)
         val outcome = when {
             intent is LocalIntent.InspectScreen -> {
                 val res = handleVisionInspect(intent.question)
+                contextTracker.recordExecuted(intent)
                 database.recordAction("inspect_screen", prompt, res.reply, res.badge ?: "SCREEN")
                 res
             }
             intent != null -> {
                 val res = executor.executeDetailed(intent)
+                contextTracker.recordExecuted(intent)
                 val toolName = intent.javaClass.simpleName
                 database.recordAction(toolName, prompt, res.reply, res.badge ?: "DONE")
                 logger.i("ACTION", "$toolName -> [${res.badge ?: "DONE"}] ${res.reply.take(100)}")
@@ -151,6 +166,7 @@ class AiraOrchestrator(
         val action = parsed.action
         if (action != null && action !is LocalIntent.InspectScreen) {
             val exec = executor.executeDetailed(action)
+            contextTracker.recordExecuted(action)
             val toolName = action.javaClass.simpleName
             database.recordAction("ai:$toolName", triggerPrompt, exec.reply, exec.badge ?: defaultBadge)
             logger.i("ACTION", "AI invoked $toolName -> ${exec.reply.take(100)}")

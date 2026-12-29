@@ -98,6 +98,18 @@ class PermissionStore(private val context: Context) {
         get() = prefs.getString(KEY_WAKE_SENSITIVITY, "balanced") ?: "balanced"
         set(value) = prefs.edit().putString(KEY_WAKE_SENSITIVITY, value).apply()
 
+    var preferredLlmBackend: String
+        get() = prefs.getString(KEY_LLM_BACKEND, "cpu") ?: "cpu"
+        set(value) = prefs.edit().putString(KEY_LLM_BACKEND, value.lowercase()).apply()
+
+    var conversationalFollowUp: Boolean
+        get() = prefs.getBoolean(KEY_FOLLOW_UP, true)
+        set(value) = prefs.edit().putBoolean(KEY_FOLLOW_UP, value).apply()
+
+    var userName: String
+        get() = prefs.getString(KEY_USER_NAME, "Ahayas")?.trim().takeUnless { it.isNullOrEmpty() } ?: "Ahayas"
+        set(value) = prefs.edit().putString(KEY_USER_NAME, value.trim().ifEmpty { "Ahayas" }).apply()
+
     companion object {
         const val BOOT_PREFS_NAME = "aira_boot_prefs"
         const val KEY_WAKE_ENABLED = "wake_word_enabled"
@@ -107,6 +119,9 @@ class PermissionStore(private val context: Context) {
         private const val KEY_API_KEY = "cloud_api_key"
         private const val KEY_SELECTED_MODEL = "selected_model_file"
         private const val KEY_WAKE_SENSITIVITY = "wake_sensitivity"
+        private const val KEY_LLM_BACKEND = "preferred_llm_backend"
+        private const val KEY_FOLLOW_UP = "conversational_follow_up"
+        private const val KEY_USER_NAME = "creator_user_name"
 
         fun isWakeEnabledFromBootStorage(context: Context): Boolean = try {
             val dp = context.createDeviceProtectedStorageContext()

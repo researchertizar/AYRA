@@ -6,6 +6,8 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import androidx.core.content.ContextCompat
 import com.aira.mobile.diagnostics.AiraLogger
 import kotlinx.coroutines.CoroutineScope
@@ -197,10 +199,11 @@ class OfflineSpeechManager(
         loadMutex.withLock { getOrLoadModelBlocking() }
     }
 
-    fun createWakeRecognizer(): Recognizer? {
+    fun createWakeRecognizer(extraAppNames: Collection<String> = emptyList()): Recognizer? {
         val model = getOrLoadModelBlocking() ?: return null
         return try {
-            Recognizer(model, WakePhraseEngine.SAMPLE_RATE.toFloat(), WakePhraseMatcher.VOSK_WAKE_GRAMMAR_JSON)
+            val grammar = WakePhraseMatcher.buildWakeGrammarJson(extraAppNames)
+            Recognizer(model, WakePhraseEngine.SAMPLE_RATE.toFloat(), grammar)
         } catch (exc: Throwable) {
             logger.e("VOSK", "Failed to create wake recognizer", exc)
             null
@@ -242,6 +245,9 @@ class OfflineSpeechManager(
         ).coerceAtLeast(chunkSize * 4)
 
         var recorder: AudioRecord? = null
+        var hwAgc: AutomaticGainControl? = null
+        var hwNs: NoiseSuppressor? = null
+        val agcProcessor = AudioSignalProcessor()
         try {
             recorder = AudioRecord(
                 MediaRecorder.AudioSource.VOICE_RECOGNITION,
@@ -253,8 +259,18 @@ class OfflineSpeechManager(
             if (recorder.state != AudioRecord.STATE_INITIALIZED) {
                 return@withContext Result.failure(IllegalStateException("Microphone is currently unavailable."))
             }
+            try {
+                if (AutomaticGainControl.isAvailable()) {
+                    hwAgc = AutomaticGainControl.create(recorder.audioSessionId)?.apply { enabled = true }
+                }
+            } catch (_: Throwable) {}
+            try {
+                if (NoiseSuppressor.isAvailable()) {
+                    hwNs = NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
+                }
+            } catch (_: Throwable) {}
 
-            logger.i("AUDIO", "Offline Vosk command capture started")
+            logger.i("AUDIO", "Offline Vosk command capture started (AGC enabled)")
             recorder.startRecording()
             val chunk = ShortArray(chunkSize)
             val startMs = System.currentTimeMillis()
@@ -266,14 +282,9 @@ class OfflineSpeechManager(
                 val read = recorder.read(chunk, 0, chunk.size)
                 if (read <= 0) continue
 
-                var sumSq = 0.0
-                for (i in 0 until read) {
-                    val v = chunk[i].toDouble()
-                    sumSq += v * v
-                }
-                val rms = sqrt(sumSq / read).toFloat()
+                val rms = agcProcessor.process(chunk, read, "sensitive")
                 onRms((rms / 4500f).coerceIn(0f, 1f))
-                if (rms > 650f) {
+                if (rms > 520f) {
                     lastVoiceMs = System.currentTimeMillis()
                     heardAnySpeech = true
                 }
@@ -316,6 +327,8 @@ class OfflineSpeechManager(
             Result.failure(exc)
         } finally {
             onRms(0f)
+            try { hwAgc?.release() } catch (_: Exception) {}
+            try { hwNs?.release() } catch (_: Exception) {}
             try { recorder?.stop() } catch (_: Exception) {}
             try { recorder?.release() } catch (_: Exception) {}
             try { recognizer.close() } catch (_: Exception) {}

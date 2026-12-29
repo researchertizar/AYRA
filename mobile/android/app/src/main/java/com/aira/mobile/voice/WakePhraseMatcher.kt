@@ -17,7 +17,18 @@ data class WakeMatchResult(
  */
 object WakePhraseMatcher {
     const val VOSK_WAKE_GRAMMAR_JSON =
-        """["hey aira","hey ayra","aira","ayra","hey ira","ira","eyra","era","air a","hey era","jarvis","[unk]"]"""
+        """["hey aira","hey ayra","hey ayrah","aira","ayra","ayrah","hey ira","ira","eyra","era","air a","hey era","jarvis","[unk]"]"""
+
+    private val CORE_FAST_COMMAND_WORDS = listOf(
+        "flashlight", "torch", "lights", "light", "flash",
+        "on", "off", "turn", "it", "this", "that", "switch",
+        "open", "close", "exit", "quit", "stop",
+        "whatsapp", "telegram", "youtube", "instagram", "camera", "settings",
+        "wifi", "bluetooth", "volume", "up", "down", "mute", "max",
+        "play", "pause", "next", "previous",
+        "go", "home", "back", "scroll", "read", "screen", "screenshot",
+        "battery", "time", "date"
+    )
 
     private val PARTIAL_RE = Regex("\"partial\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"")
     private val TEXT_RE = Regex("\"text\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"")
@@ -25,8 +36,10 @@ object WakePhraseMatcher {
     private val STRICT_TOKENS = setOf(
         "hey aira",
         "hey ayra",
+        "hey ayrah",
         "aira",
         "ayra",
+        "ayrah",
         "hey ira",
         "hey era",
         "jarvis"
@@ -38,6 +51,37 @@ object WakePhraseMatcher {
         "air a",
         "era"
     )
+
+    private val WEAK_SINGLE_TOKENS = setOf("ira", "eyra", "era")
+
+    fun isWeakSingleToken(matchedPhrase: String): Boolean = matchedPhrase in WEAK_SINGLE_TOKENS
+
+    /**
+     * Builds a compact Vosk grammar JSON combining wake phrases + core fast commands
+     * + sanitized installed app names so one-breath calls like "ayrah flashlight" or
+     * "hey aira close whatsapp" are captured completely offline without reopening the mic.
+     */
+    fun buildWakeGrammarJson(extraAppNames: Collection<String> = emptyList()): String {
+        val tokens = LinkedHashSet<String>()
+        listOf(
+            "hey aira", "hey ayra", "hey ayrah",
+            "aira", "ayra", "ayrah",
+            "hey ira", "ira", "eyra", "era", "air a", "hey era", "jarvis"
+        ).forEach { tokens.add(it) }
+        CORE_FAST_COMMAND_WORDS.forEach { tokens.add(it) }
+        for (app in extraAppNames) {
+            val cleaned = app.lowercase(Locale.US)
+                .replace(Regex("[^a-z0-9\\s]"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            val wordCount = cleaned.split(' ').size
+            if (cleaned.length in 3..18 && wordCount in 1..2 && tokens.size < 140) {
+                tokens.add(cleaned)
+            }
+        }
+        tokens.add("[unk]")
+        return tokens.joinToString(prefix = "[", postfix = "]", separator = ",") { "\"$it\"" }
+    }
 
     /** Parses a Vosk `partialResult` or `result` JSON string into plain text. */
     fun extractHypothesis(voskJson: String): Pair<String, Boolean> {

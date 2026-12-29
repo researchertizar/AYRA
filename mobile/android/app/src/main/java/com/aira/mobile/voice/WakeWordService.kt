@@ -15,6 +15,8 @@ import android.content.pm.ServiceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -37,15 +39,13 @@ import kotlin.math.sqrt
 
 /**
  * 24/7 Always-On offline wake-word service tuned for Realme 13 5G (Android 16):
- * - Primary engine: Vosk grammar-constrained phonetic spotter catching
- *   "Hey AIRA", "Hey AYRA", "AIRAaaa", "AYRAaaa", "Hey Ira", "Eyra" 100% offline.
- * - Fallback engine: MFCC/DTW + relaxed cadence while the 39 MB voice pack downloads.
- * - Coordinates exclusive mic ownership through AiraRuntime.audioArbitrator so
- *   SpeechRecognizer / Offline STT never hit ERROR_RECOGNIZER_BUSY (8).
- * - Survives app swipe-close (`stopWithTask=false` + AlarmManager restart in `onTaskRemoved`),
- *   screen-off Doze (`PARTIAL_WAKE_LOCK`), and phone reboot (`BootCompletedReceiver`).
- * - Summons the windowless holographic HUD directly over active apps (OverlayHudService)
- *   or wakes the locked/off screen directly into borderless AssistHudActivity.
+ * - Primary engine: Vosk dynamic grammar-constrained phonetic spotter + fast command words
+ *   ("Hey AIRA", "Hey AYRA", "AIRAaaa", "ayrah flashlight", "aira lights on", "close whatsapp").
+ * - Front-end conditioning: hardware AGC + NoiseSuppressor + software AudioSignalProcessor
+ *   so quiet / low-volume / distant calls trigger reliably.
+ * - Zero-gap tail-capture window: plays crisp crystalline JARVIS chime immediately on wake
+ *   and stays open up to 1.25s to capture one-breath fast commands without reopening STT.
+ * - Survives app swipe-close (ignoring AssistHudActivity dismissals), screen-off Doze, & reboot.
  */
 class WakeWordService : Service() {
     @Volatile
@@ -69,7 +69,6 @@ class WakeWordService : Service() {
         createChannels()
         templates = WakeTemplateStore.loadTemplates(WakeTemplateStore.fileIn(filesDir))
 
-        // Sync boot mirror flag in case user enabled wake word on v3.0
         try {
             val prefs = AiraRuntime.orchestrator(this).permissions
             if (prefs.wakeWordEnabled) {
@@ -78,7 +77,7 @@ class WakeWordService : Service() {
         } catch (_: Exception) {}
 
         if (!promoteToForeground()) {
-            logger.w("WAKE", "Cannot promote WakeWordService to foreground (missing mic permission or FGS restriction)")
+            logger.w("WAKE", "Cannot promote WakeWordService to foreground")
             isRunning = false
             stopSelf()
             return
@@ -131,6 +130,13 @@ class WakeWordService : Service() {
                 return START_STICKY
             }
         }
+
+        // Idempotent: don't tear down or spam logs if already running smoothly
+        if (isRunning && workerThread?.isAlive == true) {
+            paused = false
+            return START_STICKY
+        }
+
         if (!promoteToForeground()) {
             isRunning = false
             stopSelf()
@@ -146,6 +152,12 @@ class WakeWordService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        // Ignore transient AssistHudActivity task removals (fixed false restart storm in logs!)
+        val removedClass = rootIntent?.component?.className.orEmpty()
+        if (removedClass.contains("AssistHudActivity")) {
+            super.onTaskRemoved(rootIntent)
+            return
+        }
         val logger = AiraRuntime.logger(this)
         val shouldStayAlive = try {
             AiraRuntime.orchestrator(this).permissions.wakeWordEnabled || PermissionStore.isWakeEnabledFromBootStorage(this)
@@ -153,7 +165,7 @@ class WakeWordService : Service() {
             PermissionStore.isWakeEnabledFromBootStorage(this)
         }
         if (shouldStayAlive) {
-            logger.i("SERVICE", "App task swiped away — scheduling 800ms WakeWordService restart")
+            logger.i("SERVICE", "Main task swiped away (${removedClass.substringAfterLast('.')}) — scheduling 800ms WakeWordService restart")
             scheduleRestart(this, 800L)
         }
         super.onTaskRemoved(rootIntent)
@@ -185,9 +197,7 @@ class WakeWordService : Service() {
             }
             wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
             lastWakeLockRenewMs = now
-        } catch (_: Exception) {
-            // Optional partial wake lock
-        }
+        } catch (_: Exception) {}
     }
 
     private fun releaseWakeLock() {
@@ -230,6 +240,12 @@ class WakeWordService : Service() {
         } catch (_: Exception) {}
     }
 
+    private fun loadInstalledAppLabels(): List<String> = try {
+        AiraRuntime.orchestrator(this).executor.listInstalledApps().map { it.label }
+    } catch (_: Exception) {
+        emptyList()
+    }
+
     private fun startCaptureLoop() {
         stopRequested = false
         workerThread = thread(name = "aira-wake-engine", priority = Thread.MIN_PRIORITY + 2) {
@@ -237,6 +253,7 @@ class WakeWordService : Service() {
             val arbitrator = AiraRuntime.audioArbitrator
             val offlineSpeech = AiraRuntime.offlineSpeech(this)
             val segmenter = UtteranceVadSegmenter()
+            val agc = AudioSignalProcessor()
             val chunkSize = WakePhraseEngine.SAMPLE_RATE / 10 // 100 ms (1600 shorts)
             val minBuf = AudioRecord.getMinBufferSize(
                 WakePhraseEngine.SAMPLE_RATE,
@@ -252,7 +269,7 @@ class WakeWordService : Service() {
                     if (paused || arbitrator.wakePausedForForeground) {
                         releaseWakeLock()
                         try {
-                            Thread.sleep(160L)
+                            Thread.sleep(150L)
                         } catch (_: InterruptedException) {
                             if (stopRequested) break
                         }
@@ -269,16 +286,18 @@ class WakeWordService : Service() {
                         break
                     }
 
-                    // Initialize Vosk grammar recognizer once the 39 MB offline voice pack finishes unpacking
                     if (voskRecognizer == null && offlineSpeech.isReady) {
-                        voskRecognizer = offlineSpeech.createWakeRecognizer()
+                        val appNames = loadInstalledAppLabels()
+                        voskRecognizer = offlineSpeech.createWakeRecognizer(appNames)
                         if (voskRecognizer != null) {
-                            logger.i("WAKE", "Vosk offline phonetic wake engine ACTIVE ('Hey AIRA' / 'Hey AYRA' / 'AIRAaaa')")
+                            logger.i("WAKE", "Vosk dynamic wake+command engine ACTIVE (AGC on, apps=${appNames.size})")
                             updateNotificationText()
                         }
                     }
 
                     var recorder: AudioRecord? = null
+                    var hwAgc: AutomaticGainControl? = null
+                    var hwNs: NoiseSuppressor? = null
                     try {
                         acquireOrRenewWakeLock()
                         val activeRecorder = AudioRecord(
@@ -295,15 +314,28 @@ class WakeWordService : Service() {
                             Thread.sleep(450L)
                             continue
                         }
+                        try {
+                            if (AutomaticGainControl.isAvailable()) {
+                                hwAgc = AutomaticGainControl.create(activeRecorder.audioSessionId)?.apply { enabled = true }
+                            }
+                        } catch (_: Throwable) {}
+                        try {
+                            if (NoiseSuppressor.isAvailable()) {
+                                hwNs = NoiseSuppressor.create(activeRecorder.audioSessionId)?.apply { enabled = true }
+                            }
+                        } catch (_: Throwable) {}
+
                         activeRecorder.startRecording()
                         arbitrator.notifyWakeAudioAcquired()
 
                         val chunk = ShortArray(chunkSize)
+                        var pendingWeakAtMs = 0L
+
                         while (!stopRequested && !paused && !arbitrator.wakePausedForForeground) {
                             acquireOrRenewWakeLock()
                             val read = activeRecorder.read(chunk, 0, chunk.size)
                             if (read <= 0) {
-                                Thread.sleep(30L)
+                                Thread.sleep(25L)
                                 continue
                             }
 
@@ -316,26 +348,77 @@ class WakeWordService : Service() {
                                 AiraRuntime.orchestrator(this).permissions.wakeSensitivity
                             } catch (_: Exception) { "balanced" }
 
+                            // Boost quiet/low-volume/distant speech smoothly before recognition
+                            val postAgcRms = agc.process(chunk, read, sensitivity)
+
                             val activeVosk = voskRecognizer
                             if (activeVosk != null) {
                                 val isFinal = activeVosk.acceptWaveForm(chunk, read)
                                 val json = if (isFinal) activeVosk.result else activeVosk.partialResult
                                 val match = WakePhraseMatcher.extractWakeMatch(json, sensitivity)
                                 if (match != null) {
-                                    lastWakeTriggerMs = now
+                                    // Guard faint single-syllable homophones ("era"/"ira") against random TV noise
+                                    val weakSingle = WakePhraseMatcher.isWeakSingleToken(match.matchedPhrase) &&
+                                        match.trailingCommand.isEmpty() &&
+                                        match.isPartial
+                                    if (weakSingle && postAgcRms < 420f) {
+                                        if (pendingWeakAtMs == 0L) pendingWeakAtMs = now
+                                        if (now - pendingWeakAtMs < 240L) continue
+                                    }
+                                    pendingWeakAtMs = 0L
+
+                                    // Play instant crystalline chime & haptic (<30ms lively feedback!)
+                                    HudSoundEffects.playWakeChime()
+                                    pulseHaptic()
+
+                                    // Zero-gap tail-capture window: stay open briefly for one-breath commands
+                                    // like "ayrah flashlight", "aira lights on", "hey ayra close whatsapp"!
+                                    var bestPhrase = match.matchedPhrase
+                                    var bestInline = match.trailingCommand
+                                    if (!isFinal) {
+                                        val tailStart = System.currentTimeMillis()
+                                        var lastVoiceMs = tailStart
+                                        while (!stopRequested && !paused && !arbitrator.wakePausedForForeground) {
+                                            val elapsedTail = System.currentTimeMillis() - tailStart
+                                            if (elapsedTail >= TAIL_MAX_MS) break
+                                            val tRead = activeRecorder.read(chunk, 0, chunk.size)
+                                            if (tRead <= 0) continue
+                                            val tRms = agc.process(chunk, tRead, sensitivity)
+                                            if (tRms > 460f) lastVoiceMs = System.currentTimeMillis()
+
+                                            val tFinal = activeVosk.acceptWaveForm(chunk, tRead)
+                                            val tJson = if (tFinal) activeVosk.result else activeVosk.partialResult
+                                            val tMatch = WakePhraseMatcher.extractWakeMatch(tJson, sensitivity)
+                                            if (tMatch != null) {
+                                                bestPhrase = tMatch.matchedPhrase
+                                                if (tMatch.trailingCommand.length >= bestInline.length) {
+                                                    bestInline = tMatch.trailingCommand
+                                                }
+                                            }
+                                            if (tFinal) break
+                                            val silenceMs = System.currentTimeMillis() - lastVoiceMs
+                                            val silenceCutoff = if (bestInline.isNotEmpty()) 380L else 300L
+                                            if (silenceMs >= silenceCutoff) break
+                                        }
+                                    }
+
+                                    lastWakeTriggerMs = System.currentTimeMillis()
                                     try { activeVosk.reset() } catch (_: Exception) {}
                                     logger.i(
                                         "WAKE",
-                                        "Matched '${match.matchedPhrase}' (partial=${match.isPartial}, inline='${match.trailingCommand}')"
+                                        "Matched '$bestPhrase' (rms=${postAgcRms.toInt()}, inline='$bestInline')"
                                     )
                                     paused = true
-                                    val inlineCmd = match.trailingCommand
+                                    try { hwAgc?.release(); hwAgc = null } catch (_: Exception) {}
+                                    try { hwNs?.release(); hwNs = null } catch (_: Exception) {}
                                     try { activeRecorder.stop() } catch (_: Exception) {}
                                     try { activeRecorder.release() } catch (_: Exception) {}
                                     recorder = null
                                     arbitrator.notifyWakeAudioReleased()
-                                    onWakeDetected(inlineCmd)
+                                    onWakeDetected(bestInline)
                                     break
+                                } else {
+                                    pendingWeakAtMs = 0L
                                 }
                             } else {
                                 // Bootstrap fallback while 39 MB offline voice pack downloads
@@ -351,8 +434,12 @@ class WakeWordService : Service() {
                                 if (triggered) {
                                     segmenter.markTriggered(now)
                                     lastWakeTriggerMs = now
+                                    HudSoundEffects.playWakeChime()
+                                    pulseHaptic()
                                     logger.i("WAKE", "Matched fallback cadence/DTW trigger")
                                     paused = true
+                                    try { hwAgc?.release(); hwAgc = null } catch (_: Exception) {}
+                                    try { hwNs?.release(); hwNs = null } catch (_: Exception) {}
                                     try { activeRecorder.stop() } catch (_: Exception) {}
                                     try { activeRecorder.release() } catch (_: Exception) {}
                                     recorder = null
@@ -371,6 +458,8 @@ class WakeWordService : Service() {
                         logger.w("WAKE", "Audio loop transient error: ${exc.message}")
                         try { Thread.sleep(280L) } catch (_: InterruptedException) {}
                     } finally {
+                        try { hwAgc?.release() } catch (_: Exception) {}
+                        try { hwNs?.release() } catch (_: Exception) {}
                         try { recorder?.stop() } catch (_: Exception) {}
                         try { recorder?.release() } catch (_: Exception) {}
                         arbitrator.notifyWakeAudioReleased()
@@ -386,7 +475,6 @@ class WakeWordService : Service() {
 
     private fun onWakeDetected(inlineCommand: String) {
         val logger = AiraRuntime.logger(this)
-        pulseHaptic()
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
@@ -394,12 +482,11 @@ class WakeWordService : Service() {
         val isLocked = km.isKeyguardLocked
         val canOverlay = Settings.canDrawOverlays(this)
 
-        // Screen ON & unlocked & overlay granted -> float the windowless holographic HUD point right over the active app!
         if (isScreenInteractive && !isLocked && canOverlay) {
             logger.i("HUD", "Summoning windowless OverlayHudService (inline='${inlineCommand.take(40)}')")
             val ov = Intent(this, OverlayHudService::class.java).apply {
                 putExtra(OverlayHudService.EXTRA_AUTO_DISMISS, true)
-                if (inlineCommand.length >= 3) {
+                if (inlineCommand.length >= 2) {
                     putExtra(OverlayHudService.EXTRA_COMMAND, inlineCommand)
                 }
             }
@@ -411,7 +498,6 @@ class WakeWordService : Service() {
             }
         }
 
-        // Screen OFF / locked / no overlay permission -> turn screen on directly into windowless AssistHudActivity
         logger.i("HUD", "Summoning lockscreen/direct AssistHudActivity (interactive=$isScreenInteractive, locked=$isLocked)")
         val hudIntent = Intent(this, AssistHudActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -419,7 +505,7 @@ class WakeWordService : Service() {
                 Intent.FLAG_ACTIVITY_SINGLE_TOP or
                 Intent.FLAG_ACTIVITY_NO_ANIMATION
             putExtra(AssistHudActivity.EXTRA_WAKE_TRIGGERED, true)
-            if (inlineCommand.length >= 3) {
+            if (inlineCommand.length >= 2) {
                 putExtra(AssistHudActivity.EXTRA_INLINE_COMMAND, inlineCommand)
             }
         }
@@ -509,7 +595,7 @@ class WakeWordService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val modeTxt = if (AiraRuntime.offlineSpeech(this).isReady) {
-            "24/7 Offline · Say \"Hey AIRA\" or \"Hey AYRA\""
+            "24/7 Offline · Say \"Hey AIRA\" or \"AYRA flashlight\""
         } else {
             "Setting up offline voice engine…"
         }
@@ -537,7 +623,8 @@ class WakeWordService : Service() {
         private const val WAKE_ALERT_CHANNEL_ID = "aira_wake_alert"
         private const val NOTIF_ID = 1001
         private const val NOTIF_ALERT_ID = 1003
-        private const val WAKE_COOLDOWN_MS = 2_400L
+        private const val WAKE_COOLDOWN_MS = 2_000L
+        private const val TAIL_MAX_MS = 1_250L
         private const val WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L
         private const val WAKE_LOCK_RENEW_MS = 8 * 60 * 1000L
 
@@ -603,10 +690,6 @@ class WakeWordService : Service() {
             } catch (_: Exception) {}
         }
 
-        /**
-         * Blocking helper (call on Dispatchers.IO) that records one short "Hey AIRA"
-         * enrollment utterance while WakeWordService is paused via AudioArbitrator.
-         */
         fun recordEnrollmentSample(
             context: Context,
             durationMs: Int = 1500,

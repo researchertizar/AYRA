@@ -56,6 +56,7 @@ class OverlayHudService : Service() {
     private var captionText: TextView? = null
     private var liveMode: Boolean = false
     private var autoDismiss: Boolean = true
+    private var didFollowUpThisTurn: Boolean = false
     private var lastTapMs: Long = 0L
     private lateinit var orchestrator: AiraOrchestrator
     private lateinit var speech: SpeechEngine
@@ -92,9 +93,11 @@ class OverlayHudService : Service() {
 
         val initialCommand = intent?.getStringExtra(EXTRA_COMMAND)?.trim().orEmpty()
         if (initialCommand.isNotEmpty()) {
+            didFollowUpThisTurn = false
             handleCommand(initialCommand)
         } else {
-            startVoiceCapture()
+            didFollowUpThisTurn = false
+            startVoiceCapture(isFollowUp = false)
         }
         return START_NOT_STICKY
     }
@@ -281,25 +284,31 @@ class OverlayHudService : Service() {
         }
     }
 
-    private fun startVoiceCapture() {
+    private fun startVoiceCapture(isFollowUp: Boolean = false) {
         handler.removeCallbacks(autoDismissRunnable)
         captionText?.setTextColor(Color.parseColor("#E0F2FE"))
-        captionText?.text = "Listening…"
+        captionText?.text = if (isFollowUp) "Anything else?" else "Listening…"
         orbView?.setMode(HolographicHudOrbView.MODE_LISTENING)
         speech.listenOnce(
-            onResult = { heard -> handleCommand(heard) },
+            onResult = { heard ->
+                didFollowUpThisTurn = isFollowUp
+                handleCommand(heard)
+            },
             onError = { err ->
                 orbView?.setMode(HolographicHudOrbView.MODE_STANDBY)
                 orbView?.setAmplitude(0f)
                 captionText?.text = err.take(80)
-                scheduleAutoDismiss(3000L)
+                scheduleAutoDismiss(2800L)
             },
             onPartial = { partial ->
                 captionText?.text = partial
             },
             onRms = { amp ->
                 orbView?.setAmplitude(amp)
-            }
+            },
+            onSilentTimeout = if (isFollowUp) {
+                { dissolveAndStop() }
+            } else null
         )
     }
 
@@ -309,6 +318,8 @@ class OverlayHudService : Service() {
         captionText?.text = text
         orbView?.setMode(HolographicHudOrbView.MODE_THINKING)
         orbView?.setAmplitude(0.35f)
+        val allowFollowUp = orchestrator.permissions.conversationalFollowUp &&
+            !text.lowercase().matches(Regex(".*\\b(?:stop|thanks|thank you|bye|goodbye|cancel|never mind|nevermind)\\b.*"))
         scope.launch {
             val outcome = orchestrator.handlePromptDetailed(text)
             captionText?.setTextColor(Color.parseColor("#F8FAFC"))
@@ -319,9 +330,12 @@ class OverlayHudService : Service() {
                 orbView?.setMode(HolographicHudOrbView.MODE_STANDBY)
                 orbView?.setAmplitude(0f)
                 if (liveMode && rootView != null) {
-                    startVoiceCapture()
+                    startVoiceCapture(isFollowUp = true)
+                } else if (allowFollowUp && !didFollowUpThisTurn && rootView != null) {
+                    didFollowUpThisTurn = true
+                    startVoiceCapture(isFollowUp = true)
                 } else {
-                    scheduleAutoDismiss(3_200L)
+                    scheduleAutoDismiss(2_800L)
                 }
             }
         }

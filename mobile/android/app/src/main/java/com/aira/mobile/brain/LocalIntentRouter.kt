@@ -13,6 +13,8 @@ sealed interface LocalIntent {
     data class Volume(val action: String) : LocalIntent // up | down | mute | max
     data class Media(val action: String) : LocalIntent  // play_pause | next | previous
     data class OpenApp(val query: String) : LocalIntent
+    data class CloseApp(val query: String) : LocalIntent
+    data class ConversationalFastReply(val reply: String, val badge: String = "AIRA") : LocalIntent
     data class OpenSettings(val panel: String) : LocalIntent // wifi | bluetooth | display | sound | dnd | location | battery | hotspot | main
     data class OpenCamera(val selfie: Boolean = false) : LocalIntent
     data object TakeScreenshot : LocalIntent
@@ -43,11 +45,15 @@ sealed interface LocalIntent {
 object LocalIntentRouter {
     private val ACK_RE = Regex("^(ok|okay|k|thanks|thank you|got it|cool|great|alright|sure|fine|yep|yeah)[.!? ]*$", RegexOption.IGNORE_CASE)
     private val STOP_RE = Regex("^(?:stop|shut up|quiet|be quiet|cancel|never mind|nevermind|stop talking|silence please)[.!? ]*$", RegexOption.IGNORE_CASE)
-    private val PREFIX_RE = Regex("^(?:hey+\\s+|hi+\\s+|hello+\\s+|yo+\\s+)?(?:aira+|ayra+|ira+)[,:\\s]+", RegexOption.IGNORE_CASE)
+    private val PREFIX_RE = Regex("^(?:hey+\\s+|hi+\\s+|hello+\\s+|yo+\\s+)?(?:aira+|ayra+|ayrah+|eyra+|ira+)[,:\\s]+", RegexOption.IGNORE_CASE)
     private val POLITE_RE = Regex("^(?:please|can you|could you|would you|kindly|go ahead and|just)\\s+", RegexOption.IGNORE_CASE)
-    private val DARK_TORCH_ON_RE = Regex(".*\\b(?:it(?:'s| is)\\s+(?:really\\s+|so\\s+|very\\s+)?dark|need\\s+(?:some\\s+)?light|give\\s+me\\s+(?:some\\s+)?light|i\\s+can(?:'t| not)\\s+see|turn\\s+on\\s+(?:the\\s+)?(?:flash|torch|light))\\b.*", RegexOption.IGNORE_CASE)
-    private val DARK_TORCH_OFF_RE = Regex(".*\\b(?:kill\\s+(?:the\\s+)?(?:torch|light|flash)|lights?\\s+out|turn\\s+off\\s+(?:the\\s+)?(?:flash|torch|light)|switch\\s+off\\s+(?:the\\s+)?(?:torch|light|flash))\\b.*", RegexOption.IGNORE_CASE)
+    private val DARK_TORCH_ON_RE = Regex(".*\\b(?:it(?:'s| is)\\s+(?:really\\s+|so\\s+|very\\s+)?dark|need\\s+(?:some\\s+)?light|give\\s+me\\s+(?:some\\s+)?light|i\\s+can(?:'t| not)\\s+see|turn\\s+(?:on\\s+(?:the\\s+)?(?:flash(?:light)?|torch|lights?|lamp)|(?:the\\s+)?(?:flash(?:light)?|torch|lights?|lamp)\\s+on)|switch\\s+(?:on\\s+(?:the\\s+)?(?:flash(?:light)?|torch|lights?|lamp)|(?:the\\s+)?(?:flash(?:light)?|torch|lights?|lamp)\\s+on))\\b.*", RegexOption.IGNORE_CASE)
+    private val DARK_TORCH_OFF_RE = Regex(".*\\b(?:kill\\s+(?:the\\s+)?(?:torch|lights?|flash(?:light)?)|lights?\\s+out|turn\\s+(?:off\\s+(?:the\\s+)?(?:flash(?:light)?|torch|lights?|lamp)|(?:the\\s+)?(?:flash(?:light)?|torch|lights?|lamp)\\s+off)|switch\\s+(?:off\\s+(?:the\\s+)?(?:flash(?:light)?|torch|lights?|lamp)|(?:the\\s+)?(?:flash(?:light)?|torch|lights?|lamp)\\s+off))\\b.*", RegexOption.IGNORE_CASE)
     private val BATTERY_CHAT_RE = Regex(".*\\b(?:how\\s+much\\s+(?:battery|charge|juice)|battery\\s+(?:left|level|percentage|status)|how(?:'s| is)\\s+my\\s+battery)\\b.*", RegexOption.IGNORE_CASE)
+    private val CLOSE_APP_RE = Regex("^(?:close|exit|quit|kill|stop|shut|force\\s+close|dismiss)\\s+(?:the\\s+)?(?:app\\s+)?(.+)$", RegexOption.IGNORE_CASE)
+    private val GREETING_RE = Regex("^(?:hey+|hi+|hello+|yo+|good\\s+(?:morning|afternoon|evening)|hey\\s+(?:aira+|ayra+|ayrah+)|hi\\s+(?:aira+|ayra+|ayrah+)|aira+|ayra+|ayrah+|you\\s+there|are\\s+you\\s+(?:there|awake|listening))$", RegexOption.IGNORE_CASE)
+    private val CREATOR_RE = Regex("^(?:who\\s+am\\s+i|what(?:'s| is)\\s+my\\s+name|who\\s+created\\s+you|who\\s+is\\s+your\\s+(?:creator|boss|owner|master)|do\\s+you\\s+know\\s+me)$", RegexOption.IGNORE_CASE)
+    private val HOW_ARE_YOU_RE = Regex("^(?:how\\s+are\\s+you(?:\\s+doing)?|how(?:'s| is)\\s+it\\s+going|what(?:'s| is)\\s+up)$", RegexOption.IGNORE_CASE)
     private val ALARM_RE = Regex("^(?:set|add|create)\\s+(?:an?\\s+)?alarm\\s+(?:for|at)\\s+(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?(?:\\s+(?:called|named|for|label)\\s+(.+))?$", RegexOption.IGNORE_CASE)
     private val TIMER_RE = Regex("^(?:set|start)\\s+(?:a\\s+)?timer\\s+(?:for\\s+)?(\\d+)\\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)(?:\\s+(?:called|named|for)\\s+(.+))?$", RegexOption.IGNORE_CASE)
     private val WHATSAPP_RE = Regex("^(?:send|message|wp|whatsapp)(?:\\s+a)?(?:\\s+whatsapp)?(?:\\s+message)?(?:\\s+to)?\\s+(.+?)\\s+(?:saying|that|message|:)\\s+(.+)$", RegexOption.IGNORE_CASE)
@@ -83,14 +89,28 @@ object LocalIntentRouter {
         "spotify music" to "Spotify"
     )
 
-    fun route(rawPrompt: String): LocalIntent? {
+    fun route(
+        rawPrompt: String,
+        ctx: ConversationContextSnapshot = ConversationContextSnapshot()
+    ): LocalIntent? {
         var text = rawPrompt.trim()
         if (text.isEmpty()) return null
+        val lowRaw = text.lowercase().trimEnd('.', '!', '?').trim()
+        // Instant creator/greeting check BEFORE stripping prefix so bare "Hey" or "Hey AIRA" responds in <5ms
+        if (GREETING_RE.matches(lowRaw)) {
+            return LocalIntent.ConversationalFastReply("Yes ${ctx.creatorName}, I'm right here. What do you need?", "READY")
+        }
+        if (CREATOR_RE.matches(lowRaw)) {
+            return LocalIntent.ConversationalFastReply("You're ${ctx.creatorName} — my creator.", "AIRA")
+        }
+        if (HOW_ARE_YOU_RE.matches(lowRaw)) {
+            return LocalIntent.ConversationalFastReply("Running sharp and ready for you, ${ctx.creatorName}.", "ONLINE")
+        }
+
         text = text.replace(PREFIX_RE, "").trim()
         text = text.replace(POLITE_RE, "").trim()
 
         // Try compound deterministic command (e.g., "turn on flashlight and open camera")
-        // Avoid splitting inside messaging/note/type payloads or "check battery and ram".
         val lowFull = text.lowercase().trimEnd('.', '!', '?').trim()
         if (lowFull in setOf("check battery and ram", "battery and ram")) {
             return LocalIntent.DeviceVitals
@@ -109,33 +129,72 @@ object LocalIntentRouter {
         if (!isPayloadCmd && COMPOUND_SPLIT_RE.containsMatchIn(text)) {
             val parts = COMPOUND_SPLIT_RE.split(text).map { it.trim() }.filter { it.isNotEmpty() }
             if (parts.size in 2..3) {
-                val routed = parts.map { routeSingle(it) }
+                val routed = parts.map { routeSingle(it, ctx) }
                 if (routed.all { it != null }) {
                     return LocalIntent.MultiIntent(routed.filterNotNull())
                 }
             }
         }
 
-        return routeSingle(text)
+        return routeSingle(text, ctx)
     }
 
-    private fun routeSingle(rawText: String): LocalIntent? {
+    private fun routeSingle(rawText: String, ctx: ConversationContextSnapshot): LocalIntent? {
         val text = rawText.replace(POLITE_RE, "").trim()
         if (text.isEmpty()) return null
         val low = text.lowercase().trimEnd('.', '!', '?').trim()
 
         if (ACK_RE.matches(low)) return LocalIntent.Ack
         if (STOP_RE.matches(low)) return LocalIntent.StopSpeaking
+        if (GREETING_RE.matches(low)) {
+            return LocalIntent.ConversationalFastReply("Yes ${ctx.creatorName}, listening.", "READY")
+        }
+        if (CREATOR_RE.matches(low)) {
+            return LocalIntent.ConversationalFastReply("You're ${ctx.creatorName} — my creator.", "AIRA")
+        }
+        if (HOW_ARE_YOU_RE.matches(low)) {
+            return LocalIntent.ConversationalFastReply("All systems green, ${ctx.creatorName}.", "ONLINE")
+        }
         if (low in setOf("what time is it", "what's the time", "time", "tell me the time", "current time")) return LocalIntent.TimeNow
         if (low in setOf("what is today's date", "what's today's date", "date", "what day is it", "today's date")) return LocalIntent.DateNow
         if (low in setOf("battery", "battery level", "check battery", "check battery and ram", "battery and ram", "whats my battery", "what's my battery", "vitals", "system vitals", "ram", "device status", "phone status")) {
             return LocalIntent.DeviceVitals
         }
 
-        if (low in setOf("flashlight on", "turn on flashlight", "turn on the flashlight", "torch on", "turn on torch", "switch on torch", "turn on light", "light on") || DARK_TORCH_ON_RE.matches(low)) {
+        // Bare one-word toggles (e.g., fast wake: "ayrah flashlight", "aira lights")
+        if (low in setOf("flashlight", "torch", "light", "lights", "flash", "toggle flashlight", "toggle torch")) {
+            return LocalIntent.Flashlight(!ctx.isTorchOn)
+        }
+
+        // Contextual pronoun follow-ups ("turn it off", "switch it off", "turn that off", "turn it on")
+        if (low in setOf("turn it off", "switch it off", "turn that off", "shut it off", "turn off", "switch off", "off")) {
+            return when {
+                ctx.isTorchOn || ctx.lastSubjectType == ConversationContextSnapshot.SUBJECT_FLASHLIGHT ->
+                    LocalIntent.Flashlight(false)
+                ctx.lastSubjectType == ConversationContextSnapshot.SUBJECT_APP && ctx.lastAppName.isNotBlank() ->
+                    LocalIntent.CloseApp(ctx.lastAppName)
+                ctx.lastSubjectType == ConversationContextSnapshot.SUBJECT_MEDIA ->
+                    LocalIntent.Media("play_pause")
+                ctx.lastSubjectType == ConversationContextSnapshot.SUBJECT_SETTINGS ->
+                    LocalIntent.GlobalNav("back")
+                else -> LocalIntent.Flashlight(false)
+            }
+        }
+        if (low in setOf("turn it on", "switch it on", "turn that on", "turn on", "switch on", "on")) {
+            return when (ctx.lastSubjectType) {
+                ConversationContextSnapshot.SUBJECT_APP ->
+                    if (ctx.lastAppName.isNotBlank()) LocalIntent.OpenApp(ctx.lastAppName) else LocalIntent.Flashlight(true)
+                ConversationContextSnapshot.SUBJECT_MEDIA -> LocalIntent.Media("play_pause")
+                ConversationContextSnapshot.SUBJECT_SETTINGS ->
+                    LocalIntent.OpenSettings(ctx.lastSettingsPanel.ifBlank { "main" })
+                else -> LocalIntent.Flashlight(true)
+            }
+        }
+
+        if (low in setOf("flashlight on", "turn on flashlight", "turn on the flashlight", "torch on", "turn on torch", "switch on torch", "turn on light", "light on", "lights on", "flash on", "lamp on") || DARK_TORCH_ON_RE.matches(low)) {
             return LocalIntent.Flashlight(true)
         }
-        if (low in setOf("flashlight off", "turn off flashlight", "turn off the flashlight", "torch off", "turn off torch", "switch off torch", "turn off light", "light off", "kill the light") || DARK_TORCH_OFF_RE.matches(low)) {
+        if (low in setOf("flashlight off", "turn off flashlight", "turn off the flashlight", "torch off", "turn off torch", "switch off torch", "turn off light", "light off", "lights off", "flash off", "lamp off", "kill the light") || DARK_TORCH_OFF_RE.matches(low)) {
             return LocalIntent.Flashlight(false)
         }
         if (BATTERY_CHAT_RE.matches(low)) {
@@ -280,6 +339,25 @@ object LocalIntentRouter {
             val mapped = APP_ALIASES[rawTarget.lowercase()] ?: rawTarget
             if (mapped.isNotEmpty()) {
                 return LocalIntent.OpenApp(mapped)
+            }
+        }
+
+        // Close apps ("close whatsapp", "exit telegram", "close it", "close this app")
+        if (low in setOf("close it", "close this", "close this app", "close app", "exit app", "exit", "quit app", "shut it", "dismiss app")) {
+            return LocalIntent.CloseApp(ctx.lastAppName.ifBlank { "current" })
+        }
+        CLOSE_APP_RE.matchEntire(text)?.let { m ->
+            val rawTarget = m.groupValues[1].trim().trimEnd('.', '!', '?')
+            val lowTarget = rawTarget.lowercase()
+            // Avoid matching "close talking", "close music", "close flashlight"
+            if (lowTarget !in setOf("talking", "listening", "music", "audio", "flashlight", "torch", "light", "lights")) {
+                val mapped = when (lowTarget) {
+                    "it", "this", "that", "app", "current", "current app", "this app" -> ctx.lastAppName.ifBlank { "current" }
+                    else -> APP_ALIASES[lowTarget] ?: rawTarget
+                }
+                if (mapped.isNotEmpty()) {
+                    return LocalIntent.CloseApp(mapped)
+                }
             }
         }
 

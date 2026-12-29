@@ -28,6 +28,7 @@ When the user asks you to PERFORM a phone action, include ONE tag on its own lin
 Available tools:
 - flashlight: {"tool":"flashlight","on":true|false}
 - open_app: {"tool":"open_app","name":"YouTube"}
+- close_app: {"tool":"close_app","name":"WhatsApp"}
 - open_settings: {"tool":"open_settings","panel":"wifi|bluetooth|display|sound|dnd|hotspot|battery|location|main"}
 - volume: {"tool":"volume","action":"up|down|mute|max"}
 - media: {"tool":"media","action":"play_pause|next|previous"}
@@ -87,6 +88,7 @@ For normal conversation or questions, just reply in 1-3 short spoken-friendly se
         return when (strings["tool"]?.lowercase()?.trim()) {
             "flashlight", "torch" -> LocalIntent.Flashlight(bools["on"] ?: true)
             "open_app", "app" -> strings["name"]?.takeIf { it.isNotBlank() }?.let { LocalIntent.OpenApp(it) }
+            "close_app", "kill_app", "exit_app" -> LocalIntent.CloseApp(strings["name"]?.ifBlank { "current" } ?: "current")
             "open_settings", "settings" -> LocalIntent.OpenSettings(strings["panel"]?.ifBlank { "main" } ?: "main")
             "volume" -> LocalIntent.Volume(strings["action"]?.ifBlank { "up" } ?: "up")
             "media" -> LocalIntent.Media(strings["action"]?.ifBlank { "play_pause" } ?: "play_pause")

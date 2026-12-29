@@ -154,6 +154,11 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             attachContext(this@MainActivity)
             systemRecognizerLauncher = { intent -> systemVoiceLauncher.launch(intent) }
         }
+        // Warm singleton TTS engine + optional local LLM right on app launch
+        AiraRuntime.voiceOut(this)
+        orchestrator.resolvePreferredModel()?.let { model ->
+            orchestrator.llm.prewarmModelAsync(model)
+        }
         if (orchestrator.permissions.wakeWordEnabled) {
             AiraRuntime.offlineSpeech(this).ensureVoicePackAsync()
             WakeWordService.ensureRunningIfEnabled(this, "app_launch")
@@ -969,7 +974,7 @@ private fun BrainStudioScreen(
                         text = if (orchestrator.llm.isLoaded) {
                             "Loaded: ${orchestrator.llm.activeModelName} (${orchestrator.llm.activeBackend})"
                         } else {
-                            "Standby: 0 MB LLM RAM · Auto LiteRT GPU → CPU"
+                            "Standby: 0 MB LLM RAM"
                         },
                         color = if (orchestrator.llm.isLoaded) AiraColors.EmeraldOk else AiraColors.InkSecondary,
                         fontSize = 12.sp,
@@ -977,6 +982,20 @@ private fun BrainStudioScreen(
                     )
                     HeaderPill("Free RAM", active = orchestrator.llm.isLoaded, activeColor = AiraColors.ArcCyan) {
                         orchestrator.unloadLlm()
+                    }
+                }
+                var llmBackend by remember { mutableStateOf(orchestrator.permissions.preferredLlmBackend) }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Engine:", color = AiraColors.InkMuted, fontSize = 11.sp)
+                    HeaderPill("LiteRT CPU (Stable)", active = llmBackend == "cpu", activeColor = AiraColors.EmeraldOk) {
+                        llmBackend = "cpu"
+                        orchestrator.permissions.preferredLlmBackend = "cpu"
+                        orchestrator.llm.preferredBackend = "cpu"
+                    }
+                    HeaderPill("LiteRT GPU", active = llmBackend == "gpu", activeColor = AiraColors.ArcCyan) {
+                        llmBackend = "gpu"
+                        orchestrator.permissions.preferredLlmBackend = "gpu"
+                        orchestrator.llm.preferredBackend = "gpu"
                     }
                 }
             }
@@ -1228,6 +1247,10 @@ private fun ControlCenterScreen(
     var wakeOn by remember(refreshTick) { mutableStateOf(WakeWordService.isRunning) }
     val offlineSpeech = remember { AiraRuntime.offlineSpeech(context) }
     val offlineState by offlineSpeech.state.collectAsState()
+    val voiceOut = remember { AiraRuntime.voiceOut(context) }
+    val ttsStatus by voiceOut.statusLabel.collectAsState()
+    var followUpEnabled by remember { mutableStateOf(orchestrator.permissions.conversationalFollowUp) }
+    var creatorName by remember { mutableStateOf(orchestrator.permissions.userName) }
     var sensitivity by remember { mutableStateOf(orchestrator.permissions.wakeSensitivity) }
     var enrolledCount by remember(refreshTick) {
         mutableIntStateOf(WakeTemplateStore.loadTemplates(WakeTemplateStore.fileIn(context.filesDir)).size)
@@ -1435,6 +1458,58 @@ private fun ControlCenterScreen(
                 }
                 if (trainStatus.isNotEmpty()) {
                     Text(trainStatus, color = AiraColors.EmeraldOk, fontSize = 12.sp)
+                }
+            }
+        }
+
+        // Voice Output (TTS) & Creator Identity Card
+        item {
+            SectionCard(title = "Voice Output & Identity") {
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Spoken Voice (TTS)", color = AiraColors.InkPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                        Text(
+                            ttsStatus,
+                            color = if (voiceOut.ready) AiraColors.EmeraldOk else AiraColors.AmberCaution,
+                            fontSize = 11.5.sp
+                        )
+                    }
+                    HeaderPill("Test", active = voiceOut.ready, activeColor = AiraColors.ArcCyan) {
+                        voiceOut.speak("Hey $creatorName, my voice engine is online and ready.")
+                    }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    HeaderPill("Fix TTS", active = false, activeColor = AiraColors.AmberCaution) {
+                        voiceOut.retryInit()
+                        openSettingsSafely(context, Intent("com.android.settings.TTS_SETTINGS"))
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Follow-up listening", color = AiraColors.InkPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                        Text("After replying, gently stay open for \"turn it off\" or \"close it\".", color = AiraColors.InkSecondary, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = followUpEnabled,
+                        colors = airaSwitchColors(),
+                        onCheckedChange = { enabled ->
+                            followUpEnabled = enabled
+                            orchestrator.permissions.conversationalFollowUp = enabled
+                        }
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = creatorName,
+                        onValueChange = { creatorName = it },
+                        label = { Text("Creator Name") },
+                        singleLine = true,
+                        colors = airaFieldColors(),
+                        modifier = Modifier.weight(1f)
+                    )
+                    HeaderPill("Save", active = true, activeColor = AiraColors.ArcCyan) {
+                        orchestrator.permissions.userName = creatorName
+                        Toast.makeText(context, "Saved: ${orchestrator.permissions.userName}", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         }

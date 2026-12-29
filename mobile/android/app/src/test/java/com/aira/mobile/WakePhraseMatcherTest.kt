@@ -39,6 +39,20 @@ class WakePhraseMatcherTest {
         assertNotNull(m6)
         assertEquals("turn off flashlight", m6?.trailingCommand)
 
+        val m7 = WakePhraseMatcher.extractWakeMatch("""{"partial":"ayrah flashlight"}""", "balanced")
+        assertNotNull(m7)
+        assertEquals("ayrah", m7?.matchedPhrase)
+        assertEquals("flashlight", m7?.trailingCommand)
+
+        assertTrue(WakePhraseMatcher.isWeakSingleToken("era"))
+        assertFalse(WakePhraseMatcher.isWeakSingleToken("hey era"))
+
+        val grammar = WakePhraseMatcher.buildWakeGrammarJson(listOf("Spotify", "WhatsApp", "Some Very Long App Name Here"))
+        assertTrue(grammar.contains("\"flashlight\""))
+        assertTrue(grammar.contains("\"close\""))
+        assertTrue(grammar.contains("\"spotify\""))
+        assertTrue(grammar.contains("\"[unk]\""))
+
         assertNull(WakePhraseMatcher.extractWakeMatch("""{"partial":"[unk]"}""", "balanced"))
         assertNull(WakePhraseMatcher.extractWakeMatch("""{"text":"hello world"}""", "sensitive"))
     }

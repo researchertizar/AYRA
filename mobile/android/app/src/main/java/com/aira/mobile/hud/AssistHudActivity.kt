@@ -210,6 +210,8 @@ private fun WindowlessAssistHudScreen(
     var subCaption by remember { mutableStateOf("") }
     var draft by remember { mutableStateOf("") }
     var dismissNonce by remember { mutableStateOf(0) }
+    var didFollowUp by remember { mutableStateOf(false) }
+    var pendingFollowUpListen by remember { mutableStateOf(false) }
 
     fun submit(text: String, speakOut: Boolean) {
         val clean = text.trim()
@@ -218,6 +220,8 @@ private fun WindowlessAssistHudScreen(
         caption = "Thinking…"
         orbMode = HolographicHudOrbView.MODE_THINKING
         audioLevel = 0.35f
+        val allowFollowUp = orchestrator.permissions.conversationalFollowUp &&
+            !clean.lowercase().matches(Regex(".*\\b(?:stop|thanks|thank you|bye|goodbye|cancel|never mind|nevermind)\\b.*"))
         scope.launch {
             val outcome = orchestrator.handlePromptDetailed(clean)
             caption = outcome.reply
@@ -230,6 +234,9 @@ private fun WindowlessAssistHudScreen(
                     audioLevel = 0f
                     if (liveTalk) {
                         pendingAutoRelisten = true
+                    } else if (wakeTriggered && allowFollowUp && !didFollowUp && !showComposer) {
+                        didFollowUp = true
+                        pendingFollowUpListen = true
                     } else if (wakeTriggered && !showComposer) {
                         dismissNonce++
                     }
@@ -241,7 +248,7 @@ private fun WindowlessAssistHudScreen(
         }
     }
 
-    fun startListen() {
+    fun startListen(isFollowUp: Boolean = false) {
         val onOk: (String) -> Unit = { heard -> submit(heard, speakOut = true) }
         val onErr: (String) -> Unit = { err ->
             orbMode = HolographicHudOrbView.MODE_STANDBY
@@ -253,13 +260,21 @@ private fun WindowlessAssistHudScreen(
         }
         onRegisterVoiceResult(onOk, onErr)
         orbMode = HolographicHudOrbView.MODE_LISTENING
-        caption = "Listening…"
+        caption = if (isFollowUp) "Anything else?" else "Listening…"
         speech.listenOnce(
             onResult = onOk,
             onError = onErr,
             onPartial = { partial -> caption = partial },
-            onRms = { level -> audioLevel = level }
+            onRms = { level -> audioLevel = level },
+            onSilentTimeout = if (isFollowUp) { { onDismiss() } } else null
         )
+    }
+
+    LaunchedEffect(pendingFollowUpListen) {
+        if (pendingFollowUpListen) {
+            pendingFollowUpListen = false
+            startListen(isFollowUp = true)
+        }
     }
 
     val micPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->

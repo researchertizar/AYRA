@@ -1,5 +1,6 @@
 package com.aira.mobile.brain
 
+import android.app.ActivityManager
 import android.content.Context
 import android.os.Build
 import android.os.PowerManager
@@ -18,12 +19,12 @@ import java.io.File
 import java.util.Locale
 
 /**
- * Tier 2 on-device LiteRT / MediaPipe LLM engine tuned for Realme 13 5G (8 GB RAM).
- * - Explicit PreferredBackend: tries LiteRT GPU (Mali-G57 OpenCL) first, automatically
- *   falling back to LiteRT CPU (new XNNPACK path, fixing RET_CHECK prefill_input_names error).
- * - Proper ChatML prompt wrapping for Qwen2.5, SmolLM, and DeepSeek models.
- * - Lazy-loaded only when needed (0 MB RAM in standby), auto-unloaded after 90s idle,
- *   immediately released on TRIM_MEMORY pressure.
+ * Tier 2 on-device LiteRT / MediaPipe LLM engine tuned for Realme 13 5G (Dimensity 6300, 8 GB RAM).
+ * - Defaults `_q8_` / INT8 quantized models directly to `LlmInference.Backend.CPU` (new LiteRT XNNPACK
+ *   path), avoiding Mali-G57 OpenCL shader hangs / OOM process kills observed in live logs.
+ * - Executes load & inference inside the engine's own SupervisorJob scope so UI/HUD cancellation
+ *   never throws `Job was cancelled` mid-load.
+ * - Warm cache kept for 5 minutes (freed immediately on TRIM_MEMORY_RUNNING_LOW).
  */
 class LocalLlmEngine(
     private val context: Context,
@@ -41,6 +42,9 @@ class LocalLlmEngine(
     @Volatile
     var activeBackend: String = "Standby"
         private set
+
+    @Volatile
+    var preferredBackend: String = "cpu" // "cpu" | "gpu"
 
     private var idleUnloadJob: Job? = null
 
@@ -86,30 +90,41 @@ class LocalLlmEngine(
         return LlmInference.createFromOptions(context, options)
     }
 
+    private fun shouldUseCpuFirst(target: File): Boolean {
+        val low = target.name.lowercase(Locale.US)
+        // INT8 / q8 models hang or OOM on Dimensity 6300 Mali-G57 OpenCL GPU; CPU XNNPACK is fast & rock-solid.
+        return preferredBackend != "gpu" || low.contains("_q8_") || low.contains("int8")
+    }
+
     private fun ensureLoadedLocked(target: File) {
         if (inference != null && loadedModelPath == target.absolutePath) return
         releaseLocked()
 
         val startMs = System.currentTimeMillis()
-        // Try Mali-G57 OpenCL GPU path first for 2-3x faster token throughput; fall back to new LiteRT CPU path.
+        val cpuFirst = shouldUseCpuFirst(target)
+        val primary = if (cpuFirst) LlmInference.Backend.CPU else LlmInference.Backend.GPU
+        val secondary = if (cpuFirst) LlmInference.Backend.GPU else LlmInference.Backend.CPU
+        val primaryName = if (cpuFirst) "LiteRT CPU" else "LiteRT GPU"
+        val secondaryName = if (cpuFirst) "LiteRT GPU" else "LiteRT CPU"
+
         val engine: LlmInference = try {
-            logger?.i("LLM", "Loading ${target.name} with LiteRT GPU backend…")
-            createWithBackend(target, LlmInference.Backend.GPU).also {
-                activeBackend = "LiteRT GPU"
+            logger?.i("LLM", "Loading ${target.name} with $primaryName backend…")
+            createWithBackend(target, primary).also {
+                activeBackend = primaryName
             }
-        } catch (gpuErr: Throwable) {
+        } catch (firstErr: Throwable) {
             logger?.w(
                 "LLM",
-                "GPU backend unavailable for ${target.name} (${gpuErr.message?.take(140)}), falling back to LiteRT CPU"
+                "$primaryName unavailable for ${target.name} (${firstErr.message?.take(140)}), falling back to $secondaryName"
             )
             try {
-                createWithBackend(target, LlmInference.Backend.CPU).also {
-                    activeBackend = "LiteRT CPU"
+                createWithBackend(target, secondary).also {
+                    activeBackend = secondaryName
                 }
-            } catch (cpuErr: Throwable) {
+            } catch (secondErr: Throwable) {
                 activeBackend = "Error"
-                logger?.e("LLM", "Failed to load ${target.name} on LiteRT CPU", cpuErr)
-                throw cpuErr
+                logger?.e("LLM", "Failed to load ${target.name} on both backends", secondErr)
+                throw secondErr
             }
         }
 
@@ -119,68 +134,96 @@ class LocalLlmEngine(
         logger?.i("LLM", "Ready: ${target.name} on $activeBackend in ${elapsedMs}ms")
     }
 
+    fun prewarmModelAsync(modelFile: File?) {
+        val target = modelFile?.takeIf { it.exists() } ?: return
+        if (isLoaded && loadedModelPath == target.absolutePath) return
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val mem = ActivityManager.MemoryInfo()
+        am?.getMemoryInfo(mem)
+        val availGb = mem.availMem / (1024.0 * 1024.0 * 1024.0)
+        if (availGb < 2.2) {
+            logger?.i("LLM", "Skipped background prewarm (only ${String.format(Locale.US, "%.1f", availGb)} GB free RAM)")
+            return
+        }
+        scope.launch {
+            mutex.withLock {
+                try {
+                    ensureLoadedLocked(target)
+                    scheduleIdleUnloadLocked()
+                } catch (_: Throwable) {
+                    // Already logged inside ensureLoadedLocked
+                }
+            }
+        }
+    }
+
     suspend fun generate(
         prompt: String,
         modelFile: File? = null,
         systemPrompt: String = AgentActionParser.SYSTEM_TOOL_PROMPT,
         contextSnippet: String = ""
-    ): String = withContext(Dispatchers.IO) {
+    ): String {
         if (isThermallyThrottled()) {
             logger?.w("LLM", "Skipped LLM generation due to THERMAL_STATUS_SEVERE")
-            return@withContext "Phone is running warm right now — using fast local commands until it cools down."
+            return "Phone is running warm right now — using fast local commands until it cools down."
         }
         val target = modelFile?.takeIf { it.exists() } ?: installedModels().firstOrNull()
-            ?: return@withContext "No local model installed yet. Open Brain tab to download SmolLM (159 MB) or Qwen2.5 1.5B in one tap."
+            ?: return "No local model installed yet. Open Brain tab to download SmolLM (159 MB) or Qwen2.5 1.5B."
 
-        mutex.withLock {
-            ensureLoadedLocked(target)
-            scheduleIdleUnloadLocked()
-            val formatted = ChatPromptFormatter.format(
-                modelFileName = target.name,
-                systemPrompt = systemPrompt,
-                contextSnippet = contextSnippet,
-                userPrompt = prompt
-            )
-            val genStart = System.currentTimeMillis()
-            val raw = inference?.generateResponse(formatted).orEmpty()
-            val clean = ChatPromptFormatter.stripSpecialTokens(raw)
-            val genMs = System.currentTimeMillis() - genStart
-            logger?.i("LLM", "Generated ${clean.length} chars on $activeBackend in ${genMs}ms")
-            scheduleIdleUnloadLocked()
-            if (clean.isEmpty()) "I didn't get a response from the local model. Try rephrasing." else clean
+        // Run inside the engine's own SupervisorJob scope so HUD close/re-trigger never cancels native load/gen!
+        return withContext(scope.coroutineContext) {
+            mutex.withLock {
+                ensureLoadedLocked(target)
+                scheduleIdleUnloadLocked()
+                val formatted = ChatPromptFormatter.format(
+                    modelFileName = target.name,
+                    systemPrompt = systemPrompt,
+                    contextSnippet = contextSnippet,
+                    userPrompt = prompt
+                )
+                val genStart = System.currentTimeMillis()
+                val raw = inference?.generateResponse(formatted).orEmpty()
+                val clean = ChatPromptFormatter.stripSpecialTokens(raw)
+                val genMs = System.currentTimeMillis() - genStart
+                logger?.i("LLM", "Generated ${clean.length} chars on $activeBackend in ${genMs}ms")
+                scheduleIdleUnloadLocked()
+                if (clean.isEmpty()) "I didn't get a response from the local model. Try rephrasing." else clean
+            }
         }
     }
 
-    suspend fun benchmarkModel(modelFile: File): String = withContext(Dispatchers.IO) {
-        if (!modelFile.exists()) return@withContext "Model file not found."
-        mutex.withLock {
-            val loadStart = System.currentTimeMillis()
-            ensureLoadedLocked(modelFile)
-            val loadSec = (System.currentTimeMillis() - loadStart) / 1000.0
+    suspend fun benchmarkModel(modelFile: File): String {
+        if (!modelFile.exists()) return "Model file not found."
+        return withContext(scope.coroutineContext) {
+            mutex.withLock {
+                val loadStart = System.currentTimeMillis()
+                ensureLoadedLocked(modelFile)
+                val loadSec = (System.currentTimeMillis() - loadStart) / 1000.0
 
-            val formatted = ChatPromptFormatter.format(
-                modelFileName = modelFile.name,
-                systemPrompt = "You are AIRA, a concise personal assistant on Android.",
-                contextSnippet = "",
-                userPrompt = "Reply in one short sentence confirming you are ready."
-            )
-            val genStart = System.currentTimeMillis()
-            val raw = inference?.generateResponse(formatted).orEmpty()
-            val output = ChatPromptFormatter.stripSpecialTokens(raw)
-            val genMs = (System.currentTimeMillis() - genStart).coerceAtLeast(1L)
-            val approxTokens = (output.split(Regex("\\s+")).size * 1.3).coerceAtLeast(1.0)
-            val tokPerSec = approxTokens / (genMs / 1000.0)
-            scheduleIdleUnloadLocked()
-            val summary = String.format(
-                Locale.getDefault(),
-                "%s · Loaded in %.1fs · %.1f tok/s · \"%s\"",
-                activeBackend,
-                loadSec,
-                tokPerSec,
-                output.take(64)
-            )
-            logger?.i("LLM", "Benchmark ${modelFile.name}: $summary")
-            summary
+                val formatted = ChatPromptFormatter.format(
+                    modelFileName = modelFile.name,
+                    systemPrompt = "You are AIRA, a concise personal assistant on Android.",
+                    contextSnippet = "",
+                    userPrompt = "Reply in one short sentence confirming you are ready."
+                )
+                val genStart = System.currentTimeMillis()
+                val raw = inference?.generateResponse(formatted).orEmpty()
+                val output = ChatPromptFormatter.stripSpecialTokens(raw)
+                val genMs = (System.currentTimeMillis() - genStart).coerceAtLeast(1L)
+                val approxTokens = (output.split(Regex("\\s+")).size * 1.3).coerceAtLeast(1.0)
+                val tokPerSec = approxTokens / (genMs / 1000.0)
+                scheduleIdleUnloadLocked()
+                val summary = String.format(
+                    Locale.getDefault(),
+                    "%s · Loaded in %.1fs · %.1f tok/s · \"%s\"",
+                    activeBackend,
+                    loadSec,
+                    tokPerSec,
+                    output.take(64)
+                )
+                logger?.i("LLM", "Benchmark ${modelFile.name}: $summary")
+                summary
+            }
         }
     }
 
@@ -220,6 +263,6 @@ class LocalLlmEngine(
     }
 
     companion object {
-        private const val IDLE_UNLOAD_MS = 90_000L
+        private const val IDLE_UNLOAD_MS = 300_000L // 5 min warm in RAM
     }
 }

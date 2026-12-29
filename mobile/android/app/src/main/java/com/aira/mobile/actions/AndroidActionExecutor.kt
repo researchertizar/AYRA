@@ -97,6 +97,8 @@ class AndroidActionExecutor(
         is LocalIntent.Volume -> requireSystem { adjustVolume(intent.action) }
         is LocalIntent.Media -> requireSystem { sendMediaKey(intent.action) }
         is LocalIntent.OpenApp -> requireSystem { launchApp(intent.query) }
+        is LocalIntent.CloseApp -> requireSystem { closeApp(intent.query) }
+        is LocalIntent.ConversationalFastReply -> ActionOutcome(intent.reply, intent.badge)
         is LocalIntent.OpenSettings -> requireSystem { openSettingsPanel(intent.panel) }
         is LocalIntent.OpenCamera -> requireSystem { openCamera(intent.selfie) }
         LocalIntent.TakeScreenshot -> requireA11y { svc ->
@@ -263,6 +265,66 @@ class AndroidActionExecutor(
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(launch)
         return ActionOutcome("Opening $appLabel.", "APP · ${appLabel.take(14).uppercase()}")
+    }
+
+    private fun closeApp(query: String): ActionOutcome {
+        val pm = context.packageManager
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val svc = AiraAccessibilityService.instance
+        val needle = query.trim().lowercase()
+
+        // Resolve target package: either currently active foreground app OR named installed app
+        val isCurrent = needle.isEmpty() || needle in setOf("current", "this", "it", "this app", "app")
+        var targetPkg: String? = null
+        var targetLabel = query
+
+        if (isCurrent) {
+            val activePkg = svc?.rootInActiveWindow?.packageName?.toString().orEmpty()
+            if (activePkg.isNotEmpty() && activePkg != context.packageName) {
+                targetPkg = activePkg
+                targetLabel = try {
+                    val info = pm.getApplicationInfo(activePkg, 0)
+                    pm.getApplicationLabel(info).toString()
+                } catch (_: Exception) {
+                    activePkg.substringAfterLast('.')
+                }
+            }
+        } else {
+            val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val apps = pm.queryIntentActivities(mainIntent, 0)
+            val match = apps.firstOrNull { it.loadLabel(pm).toString().lowercase() == needle }
+                ?: apps.firstOrNull { it.loadLabel(pm).toString().lowercase().startsWith(needle) }
+                ?: apps.firstOrNull { it.loadLabel(pm).toString().lowercase().contains(needle) }
+                ?: apps.firstOrNull { it.activityInfo.packageName.lowercase().contains(needle) }
+            if (match != null) {
+                targetPkg = match.activityInfo.packageName
+                targetLabel = match.loadLabel(pm).toString()
+            } else {
+                return ActionOutcome("I couldn't find an installed app named '$query'.")
+            }
+        }
+
+        val activePkg = svc?.rootInActiveWindow?.packageName?.toString().orEmpty()
+        val isOnScreen = isCurrent || (targetPkg != null && activePkg == targetPkg)
+        if (isOnScreen) {
+            val wentHome = svc?.performGlobal("home") == true
+            if (!wentHome) {
+                try {
+                    val home = Intent(Intent.ACTION_MAIN)
+                        .addCategory(Intent.CATEGORY_HOME)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(home)
+                } catch (_: Exception) {}
+            }
+        }
+
+        if (!targetPkg.isNullOrEmpty() && targetPkg != context.packageName) {
+            try {
+                am.killBackgroundProcesses(targetPkg)
+            } catch (_: Exception) {}
+            return ActionOutcome("Closed $targetLabel.", "CLOSED · ${targetLabel.take(12).uppercase()}")
+        }
+        return ActionOutcome("Returned home.", "HOME")
     }
 
     private fun openSettingsPanel(panel: String): ActionOutcome {

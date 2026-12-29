@@ -14,10 +14,9 @@ import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
 import androidx.core.content.ContextCompat
 import com.aira.mobile.AiraRuntime
+import com.aira.mobile.brain.SttCandidateRanker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -28,11 +27,11 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 
 /**
- * Hybrid Offline/Online Speech-to-Text + Text-to-Speech engine tuned for Android 14–16 & Realme UI:
- * - Synchronously acquires the mic through AiraRuntime.audioArbitrator so WakeWordService's
- *   AudioRecord is 100% released before STT starts (eliminating ERROR_RECOGNIZER_BUSY / Error 8).
- * - Automatically uses 100% offline Vosk STT when offline, screen-locked, OR when Google
- *   SpeechRecognizer fails with Error 8 (Busy), Error 9 (IPC blocked), or Error 1/2 (Network).
+ * Hybrid Offline/Online Speech-to-Text delegating all speech output to the process-wide
+ * singleton AiraRuntime.voiceOut(appContext) so TTS never re-initializes or fails on ColorOS.
+ * - N-best STT candidate ranking (`EXTRA_MAX_RESULTS = 5` + `SttCandidateRanker`)
+ * - Tuned silence windows for snappy natural conversation
+ * - Supports `silentTimeout = true` for automatic follow-up listen turns
  */
 class SpeechEngine(context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -40,86 +39,26 @@ class SpeechEngine(context: Context) {
     private val appContext = context.applicationContext
     private val logger = AiraRuntime.logger(appContext)
     private val offlineSpeech = AiraRuntime.offlineSpeech(appContext)
+    private val voiceOut = AiraRuntime.voiceOut(appContext)
     private var hostContext: Context = context
-    private var tts: TextToSpeech? = null
-    private var ttsReady = false
     private var recognizer: SpeechRecognizer? = null
     private var listenJob: Job? = null
 
-    /** Hooked by MainActivity / AssistHudActivity for foreground fallback when Vosk is not installed yet. */
     var systemRecognizerLauncher: ((Intent) -> Unit)? = null
 
-    @Volatile
-    var isSpeaking: Boolean = false
-        private set
-
-    @Volatile
-    private var pendingOnDone: (() -> Unit)? = null
-
-    init {
-        tts = TextToSpeech(appContext) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                tts?.language = Locale.US
-                tts?.setSpeechRate(1.04f)
-                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) {
-                        isSpeaking = true
-                    }
-
-                    override fun onDone(utteranceId: String?) {
-                        isSpeaking = false
-                        val cb = pendingOnDone
-                        pendingOnDone = null
-                        if (cb != null) mainHandler.post { cb() }
-                    }
-
-                    @Deprecated("Deprecated in Java")
-                    override fun onError(utteranceId: String?) {
-                        isSpeaking = false
-                        val cb = pendingOnDone
-                        pendingOnDone = null
-                        if (cb != null) mainHandler.post { cb() }
-                    }
-
-                    override fun onError(utteranceId: String?, errorCode: Int) {
-                        isSpeaking = false
-                        val cb = pendingOnDone
-                        pendingOnDone = null
-                        if (cb != null) mainHandler.post { cb() }
-                    }
-                })
-                ttsReady = true
-                logger.i("TTS", "Android TextToSpeech ready")
-            } else {
-                logger.w("TTS", "TextToSpeech init failed (status=$status)")
-            }
-        }
-    }
+    val isSpeaking: Boolean
+        get() = voiceOut.isSpeaking
 
     fun attachContext(ctx: Context) {
         hostContext = ctx
     }
 
     fun speak(rawText: String, onDone: (() -> Unit)? = null) {
-        val clean = sanitizeForSpeech(rawText)
-        if (!ttsReady || clean.isEmpty()) {
-            onDone?.let { mainHandler.post { it() } }
-            return
-        }
-        pendingOnDone = onDone
-        isSpeaking = true
-        val res = tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, UTTERANCE_ID)
-        if (res != TextToSpeech.SUCCESS) {
-            isSpeaking = false
-            pendingOnDone = null
-            onDone?.let { mainHandler.post { it() } }
-        }
+        voiceOut.speak(rawText, onDone)
     }
 
     fun stopSpeaking() {
-        pendingOnDone = null
-        isSpeaking = false
-        tts?.stop()
+        voiceOut.stop()
     }
 
     fun cancelListening() {
@@ -129,9 +68,7 @@ class SpeechEngine(context: Context) {
             try {
                 recognizer?.cancel()
                 recognizer?.destroy()
-            } catch (_: Exception) {
-                // Ignore cleanup failure
-            }
+            } catch (_: Exception) {}
             recognizer = null
         }
     }
@@ -141,6 +78,10 @@ class SpeechEngine(context: Context) {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1150L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 900L)
             putExtra(RecognizerIntent.EXTRA_PROMPT, "AIRA is listening…")
             if (preferOffline) {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
@@ -152,7 +93,8 @@ class SpeechEngine(context: Context) {
         onError: (String) -> Unit,
         onPartial: (String) -> Unit = {},
         onRms: (Float) -> Unit = {},
-        preferOffline: Boolean = false
+        preferOffline: Boolean = false,
+        onSilentTimeout: (() -> Unit)? = null
     ) {
         stopSpeaking()
         listenJob?.cancel()
@@ -168,16 +110,14 @@ class SpeechEngine(context: Context) {
                 return@launch
             }
 
-            // Wait synchronously until WakeWordService has 100% closed its AudioRecord!
             val released = AiraRuntime.audioArbitrator.acquireForForegroundCommand(timeoutMs = 800L)
             logger.i("AUDIO", "Mic handoff acquired (wakeReleased=$released)")
-            // Give Android AudioFlinger / Google binder a brief settle window after releasing previous client
             destroyRecognizerNow()
-            delay(95L)
+            delay(85L)
 
             val shouldPreferOffline = preferOffline || !isInternetAvailable() || isDeviceLocked()
             if (shouldPreferOffline && offlineSpeech.isReady) {
-                runOfflineFallback(onResult, onError, onPartial, onRms)
+                runOfflineFallback(onResult, onError, onPartial, onRms, onSilentTimeout)
                 return@launch
             }
 
@@ -187,7 +127,8 @@ class SpeechEngine(context: Context) {
                 onPartial = onPartial,
                 onRms = onRms,
                 useExplicitComponent = true,
-                allowActivityFallback = true
+                allowActivityFallback = true,
+                onSilentTimeout = onSilentTimeout
             )
         }
     }
@@ -204,19 +145,26 @@ class SpeechEngine(context: Context) {
         onResult: (String) -> Unit,
         onError: (String) -> Unit,
         onPartial: (String) -> Unit,
-        onRms: (Float) -> Unit
+        onRms: (Float) -> Unit,
+        onSilentTimeout: (() -> Unit)?
     ) {
         listenJob = scope.launch {
+            val maxDur = if (onSilentTimeout != null) 4_800L else 7_500L
             val res = offlineSpeech.listenCommandOffline(
-                maxDurationMs = 7_500L,
+                maxDurationMs = maxDur,
                 silenceTimeoutMs = 1_300L,
                 onPartial = { txt -> mainHandler.post { onPartial(txt) } },
                 onRms = { lvl -> mainHandler.post { onRms(lvl) } }
             )
             res.onSuccess { text ->
-                onResult(text)
+                val repaired = SttCandidateRanker.repairCommonMistakes(text)
+                onResult(if (repaired.isNotBlank()) repaired else text)
             }.onFailure { err ->
-                onError(err.message ?: "No speech detected — tap the orb to try again.")
+                if (onSilentTimeout != null && (err.message?.contains("No speech") == true)) {
+                    onSilentTimeout()
+                } else {
+                    onError(err.message ?: "No speech detected — tap the orb to try again.")
+                }
             }
         }
     }
@@ -227,14 +175,15 @@ class SpeechEngine(context: Context) {
         onPartial: (String) -> Unit,
         onRms: (Float) -> Unit,
         useExplicitComponent: Boolean,
-        allowActivityFallback: Boolean
+        allowActivityFallback: Boolean,
+        onSilentTimeout: (() -> Unit)?
     ) {
         val ctx = hostContext
         val explicitComp = if (useExplicitComponent) resolveExternalRecognizer(ctx) else null
         if (!SpeechRecognizer.isRecognitionAvailable(ctx) && explicitComp == null) {
             if (offlineSpeech.isReady) {
                 logger.i("AUDIO", "No system SpeechRecognizer — switching to offline Vosk")
-                runOfflineFallback(onResult, onError, onPartial, onRms)
+                runOfflineFallback(onResult, onError, onPartial, onRms, onSilentTimeout)
                 return
             }
             val launcher = systemRecognizerLauncher
@@ -274,8 +223,13 @@ class SpeechEngine(context: Context) {
 
                 override fun onError(error: Int) {
                     onRms(0f)
+                    // Gentle follow-up listen timed out quietly — dissolve silently instead of alarming user
+                    if (onSilentTimeout != null && (error == 6 || error == 7)) {
+                        logger.i("AUDIO", "Follow-up window silent (error=$error) — dissolving quietly")
+                        onSilentTimeout()
+                        return
+                    }
                     logger.w("AUDIO", "SpeechRecognizer error=$error (explicit=$useExplicitComponent)")
-                    // Step 1: retry with default system recognizer if explicit binding hit a transient/IPC error.
                     if (useExplicitComponent && error in setOf(5, 8, 9, 10, 12, 13)) {
                         mainHandler.postDelayed({
                             startOnlineListening(
@@ -284,18 +238,17 @@ class SpeechEngine(context: Context) {
                                 onPartial = onPartial,
                                 onRms = onRms,
                                 useExplicitComponent = false,
-                                allowActivityFallback = allowActivityFallback
+                                allowActivityFallback = allowActivityFallback,
+                                onSilentTimeout = onSilentTimeout
                             )
-                        }, 120L)
+                        }, 110L)
                         return
                     }
-                    // Step 2: Seamlessly fall back to 100% offline Vosk STT on Busy (8), IPC blocked (9), or Network (1/2/4/5)
                     if (error in setOf(1, 2, 4, 5, 8, 9, 10, 12, 13) && offlineSpeech.isReady) {
                         logger.i("AUDIO", "Switching transparently to offline Vosk after error=$error")
-                        runOfflineFallback(onResult, onError, onPartial, onRms)
+                        runOfflineFallback(onResult, onError, onPartial, onRms, onSilentTimeout)
                         return
                     }
-                    // Step 3: Last-resort foreground Activity sheet on ColorOS Error 9 if Vosk isn't downloaded yet
                     if (error == 9 && allowActivityFallback && !isDeviceLocked()) {
                         val launcher = systemRecognizerLauncher
                         if (launcher != null) {
@@ -310,10 +263,21 @@ class SpeechEngine(context: Context) {
 
                 override fun onResults(results: Bundle?) {
                     onRms(0f)
-                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val top = matches?.firstOrNull()?.trim().orEmpty()
-                    logger.i("AUDIO", "SpeechRecognizer heard: \"${top.take(80)}\"")
-                    if (top.isNotEmpty()) onResult(top) else onError("No speech detected — tap the orb to try again.")
+                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                    val ctxSnap = try {
+                        AiraRuntime.orchestrator(appContext).currentContextSnapshot()
+                    } catch (_: Exception) {
+                        com.aira.mobile.brain.ConversationContextSnapshot()
+                    }
+                    val best = SttCandidateRanker.pickBestTranscript(matches, ctxSnap)
+                    logger.i("AUDIO", "Heard best=\"${best.take(80)}\" from=${matches.take(3)}")
+                    if (best.isNotEmpty()) {
+                        onResult(best)
+                    } else if (onSilentTimeout != null) {
+                        onSilentTimeout()
+                    } else {
+                        onError("No speech detected — tap the orb to try again.")
+                    }
                 }
 
                 override fun onPartialResults(partialResults: Bundle?) {
@@ -328,7 +292,7 @@ class SpeechEngine(context: Context) {
         } catch (exc: Exception) {
             logger.e("AUDIO", "SpeechRecognizer exception", exc)
             if (offlineSpeech.isReady) {
-                runOfflineFallback(onResult, onError, onPartial, onRms)
+                runOfflineFallback(onResult, onError, onPartial, onRms, onSilentTimeout)
                 return
             }
             if (allowActivityFallback && !isDeviceLocked()) {
@@ -381,16 +345,11 @@ class SpeechEngine(context: Context) {
     fun destroy() {
         cancelListening()
         scope.cancel()
-        pendingOnDone = null
-        isSpeaking = false
-        tts?.stop()
-        tts?.shutdown()
-        tts = null
         systemRecognizerLauncher = null
+        // NOTE: Do NOT shut down singleton voiceOut here so TTS remains warm across HUD opens!
     }
 
     companion object {
-        private const val UTTERANCE_ID = "aira_reply"
         private val THINK_BLOCK_RE = Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE)
         private val ACTION_BLOCK_RE = Regex("<action>[\\s\\S]*?</action>", RegexOption.IGNORE_CASE)
         private val MD_LINK_RE = Regex("\\[([^]]+)]\\([^)]+\\)")
