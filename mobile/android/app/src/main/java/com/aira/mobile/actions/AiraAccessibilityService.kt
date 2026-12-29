@@ -249,19 +249,28 @@ class AiraAccessibilityService : AccessibilityService() {
 
     fun scroll(direction: String): Boolean {
         val metrics = resources.displayMetrics
-        val x = metrics.widthPixels * 0.5f
-        val startY: Float
-        val endY: Float
-        if (direction.equals("up", ignoreCase = true)) {
-            startY = metrics.heightPixels * 0.30f
-            endY = metrics.heightPixels * 0.78f
-        } else {
-            startY = metrics.heightPixels * 0.78f
-            endY = metrics.heightPixels * 0.30f
-        }
-        val path = Path().apply {
-            moveTo(x, startY)
-            lineTo(x, endY)
+        val path = Path()
+        when (direction.lowercase()) {
+            "up" -> {
+                val x = metrics.widthPixels * 0.5f
+                path.moveTo(x, metrics.heightPixels * 0.30f)
+                path.lineTo(x, metrics.heightPixels * 0.78f)
+            }
+            "left" -> {
+                val y = metrics.heightPixels * 0.5f
+                path.moveTo(metrics.widthPixels * 0.82f, y)
+                path.lineTo(metrics.widthPixels * 0.18f, y)
+            }
+            "right" -> {
+                val y = metrics.heightPixels * 0.5f
+                path.moveTo(metrics.widthPixels * 0.18f, y)
+                path.lineTo(metrics.widthPixels * 0.82f, y)
+            }
+            else -> {
+                val x = metrics.widthPixels * 0.5f
+                path.moveTo(x, metrics.heightPixels * 0.78f)
+                path.lineTo(x, metrics.heightPixels * 0.30f)
+            }
         }
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, 260))

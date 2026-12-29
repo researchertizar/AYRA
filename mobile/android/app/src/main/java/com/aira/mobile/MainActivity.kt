@@ -115,6 +115,7 @@ import com.aira.mobile.voice.WakePhraseEngine
 import com.aira.mobile.voice.WakeTemplateStore
 import com.aira.mobile.voice.WakeWordService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -386,6 +387,9 @@ private fun ChatHomeScreen(
     var installedApps by remember { mutableStateOf<List<InstalledAppInfo>>(emptyList()) }
     var torchOn by remember { mutableStateOf(orchestrator.executor.isTorchOn) }
     var brainLabel by remember { mutableStateOf(orchestrator.activeBrainLabel()) }
+    var activePromptJob by remember { mutableStateOf<Job?>(null) }
+    var pendingBargeInListen by remember { mutableStateOf(false) }
+    var pendingInlineCmd by remember { mutableStateOf<String?>(null) }
 
     fun syncHistory() {
         messages.clear()
@@ -410,26 +414,50 @@ private fun ChatHomeScreen(
     fun submitPrompt(text: String, speakOut: Boolean) {
         val clean = text.trim()
         if (clean.isEmpty()) return
+        activePromptJob?.cancel()
+        speech.stopSpeaking()
         showQuickDrawer = false
         voiceState = VoiceUiState.THINKING
         statusText = "Thinking…"
-        scope.launch {
+        activePromptJob = scope.launch {
             val outcome = orchestrator.handlePromptDetailed(clean)
             syncHistory()
             if (speakOut) {
                 voiceState = VoiceUiState.SPEAKING
                 statusText = outcome.badge ?: "Speaking"
-                speech.speak(outcome.reply) {
-                    voiceState = VoiceUiState.STANDBY
-                    audioLevel = 0f
-                    statusText = "Ready"
-                    if (liveTalk) pendingAutoRelisten = true
-                }
+                speech.speakWithBargeIn(
+                    rawText = outcome.reply,
+                    onStopOnly = {
+                        voiceState = VoiceUiState.STANDBY
+                        audioLevel = 0f
+                        statusText = "Paused"
+                    },
+                    onInterruptedListen = {
+                        pendingBargeInListen = true
+                    },
+                    onInlineCommand = { cmd ->
+                        pendingInlineCmd = cmd
+                    },
+                    onDone = {
+                        voiceState = VoiceUiState.STANDBY
+                        audioLevel = 0f
+                        statusText = "Ready"
+                        if (liveTalk) pendingAutoRelisten = true
+                    }
+                )
             } else {
                 voiceState = VoiceUiState.STANDBY
                 audioLevel = 0f
                 statusText = outcome.badge ?: "Ready"
             }
+        }
+    }
+
+    LaunchedEffect(pendingInlineCmd) {
+        val cmd = pendingInlineCmd
+        if (!cmd.isNullOrBlank()) {
+            pendingInlineCmd = null
+            submitPrompt(cmd, speakOut = true)
         }
     }
 
@@ -476,6 +504,13 @@ private fun ChatHomeScreen(
                 ) == PackageManager.PERMISSION_GRANTED
                 if (hasMic) startListening() else micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
             }
+        }
+    }
+
+    LaunchedEffect(pendingBargeInListen) {
+        if (pendingBargeInListen) {
+            pendingBargeInListen = false
+            startListening()
         }
     }
 

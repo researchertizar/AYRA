@@ -31,6 +31,7 @@ import com.aira.mobile.voice.SpeechEngine
 import com.aira.mobile.voice.WakeWordService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -58,6 +59,7 @@ class OverlayHudService : Service() {
     private var autoDismiss: Boolean = true
     private var didFollowUpThisTurn: Boolean = false
     private var lastTapMs: Long = 0L
+    private var activeCommandJob: Job? = null
     private lateinit var orchestrator: AiraOrchestrator
     private lateinit var speech: SpeechEngine
 
@@ -314,30 +316,49 @@ class OverlayHudService : Service() {
 
     private fun handleCommand(text: String) {
         handler.removeCallbacks(autoDismissRunnable)
+        activeCommandJob?.cancel()
+        speech.stopSpeaking()
         captionText?.setTextColor(Color.parseColor("#7DD3FC"))
         captionText?.text = text
         orbView?.setMode(HolographicHudOrbView.MODE_THINKING)
         orbView?.setAmplitude(0.35f)
         val allowFollowUp = orchestrator.permissions.conversationalFollowUp &&
             !text.lowercase().matches(Regex(".*\\b(?:stop|thanks|thank you|bye|goodbye|cancel|never mind|nevermind)\\b.*"))
-        scope.launch {
+        activeCommandJob = scope.launch {
             val outcome = orchestrator.handlePromptDetailed(text)
             captionText?.setTextColor(Color.parseColor("#F8FAFC"))
             captionText?.text = outcome.reply
             orbView?.setMode(HolographicHudOrbView.MODE_SPEAKING)
             orbView?.setAmplitude(0.55f)
-            speech.speak(outcome.reply) {
-                orbView?.setMode(HolographicHudOrbView.MODE_STANDBY)
-                orbView?.setAmplitude(0f)
-                if (liveMode && rootView != null) {
-                    startVoiceCapture(isFollowUp = true)
-                } else if (allowFollowUp && !didFollowUpThisTurn && rootView != null) {
-                    didFollowUpThisTurn = true
-                    startVoiceCapture(isFollowUp = true)
-                } else {
-                    scheduleAutoDismiss(2_800L)
+            speech.speakWithBargeIn(
+                rawText = outcome.reply,
+                onStopOnly = {
+                    orbView?.setMode(HolographicHudOrbView.MODE_STANDBY)
+                    orbView?.setAmplitude(0f)
+                    captionText?.text = "Paused."
+                    scheduleAutoDismiss(2_200L)
+                },
+                onInterruptedListen = {
+                    didFollowUpThisTurn = false
+                    startVoiceCapture(isFollowUp = false)
+                },
+                onInlineCommand = { cmd ->
+                    didFollowUpThisTurn = false
+                    handleCommand(cmd)
+                },
+                onDone = {
+                    orbView?.setMode(HolographicHudOrbView.MODE_STANDBY)
+                    orbView?.setAmplitude(0f)
+                    if (liveMode && rootView != null) {
+                        startVoiceCapture(isFollowUp = true)
+                    } else if (allowFollowUp && !didFollowUpThisTurn && rootView != null) {
+                        didFollowUpThisTurn = true
+                        startVoiceCapture(isFollowUp = true)
+                    } else {
+                        scheduleAutoDismiss(2_800L)
+                    }
                 }
-            }
+            )
         }
     }
 

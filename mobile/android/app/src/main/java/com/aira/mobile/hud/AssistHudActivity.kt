@@ -1,6 +1,7 @@
 package com.aira.mobile.hud
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -47,6 +48,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -78,6 +80,7 @@ import com.aira.mobile.ui.AiraTheme
 import com.aira.mobile.ui.airaPressScale
 import com.aira.mobile.voice.SpeechEngine
 import com.aira.mobile.voice.WakeWordService
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -92,6 +95,9 @@ class AssistHudActivity : ComponentActivity() {
     private val autoFinishHandler = Handler(Looper.getMainLooper())
     private var pendingVoiceCallback: ((String) -> Unit)? = null
     private var pendingVoiceError: ((String) -> Unit)? = null
+    private var retriggerSignal = mutableIntStateOf(0)
+    private var latestInlineCommand = mutableStateOf("")
+    private var latestWakeTriggered = mutableStateOf(false)
 
     private val systemVoiceLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -132,19 +138,28 @@ class AssistHudActivity : ComponentActivity() {
             systemRecognizerLauncher = { intent -> systemVoiceLauncher.launch(intent) }
         }
 
-        val wakeTriggered = intent?.getBooleanExtra(EXTRA_WAKE_TRIGGERED, false) == true
-        val inlineCommand = intent?.getStringExtra(EXTRA_INLINE_COMMAND)?.trim().orEmpty()
+        latestWakeTriggered.value = intent?.getBooleanExtra(EXTRA_WAKE_TRIGGERED, false) == true
+        latestInlineCommand.value = intent?.getStringExtra(EXTRA_INLINE_COMMAND)?.trim().orEmpty()
 
         setContent {
             AiraTheme {
                 WindowlessAssistHudScreen(
                     orchestrator = orchestrator,
                     speech = speech,
-                    wakeTriggered = wakeTriggered,
-                    inlineCommand = inlineCommand,
+                    wakeTriggered = latestWakeTriggered.value,
+                    inlineCommand = latestInlineCommand.value,
+                    retriggerSignal = retriggerSignal.intValue,
                     onRegisterVoiceResult = { ok, err ->
                         pendingVoiceCallback = ok
                         pendingVoiceError = err
+                    },
+                    onRequestUnlockForApp = {
+                        try {
+                            val km = getSystemService(KEYGUARD_SERVICE) as? KeyguardManager
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && km?.isKeyguardLocked == true) {
+                                km.requestDismissKeyguard(this@AssistHudActivity, null)
+                            }
+                        } catch (_: Exception) {}
                     },
                     onOpenFullApp = {
                         startActivity(
@@ -157,6 +172,14 @@ class AssistHudActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        latestWakeTriggered.value = intent.getBooleanExtra(EXTRA_WAKE_TRIGGERED, false)
+        latestInlineCommand.value = intent.getStringExtra(EXTRA_INLINE_COMMAND)?.trim().orEmpty()
+        retriggerSignal.intValue++
     }
 
     override fun onResume() {
@@ -194,7 +217,9 @@ private fun WindowlessAssistHudScreen(
     speech: SpeechEngine,
     wakeTriggered: Boolean,
     inlineCommand: String,
+    retriggerSignal: Int,
     onRegisterVoiceResult: (onOk: (String) -> Unit, onErr: (String) -> Unit) -> Unit,
+    onRequestUnlockForApp: () -> Unit,
     onOpenFullApp: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -212,39 +237,76 @@ private fun WindowlessAssistHudScreen(
     var dismissNonce by remember { mutableStateOf(0) }
     var didFollowUp by remember { mutableStateOf(false) }
     var pendingFollowUpListen by remember { mutableStateOf(false) }
+    var pendingListenNow by remember { mutableStateOf(false) }
+    var pendingInlineRun by remember { mutableStateOf<String?>(null) }
+    var activeJob by remember { mutableStateOf<Job?>(null) }
 
     fun submit(text: String, speakOut: Boolean) {
         val clean = text.trim()
         if (clean.isEmpty()) return
+        activeJob?.cancel()
+        speech.stopSpeaking()
         subCaption = clean
         caption = "Thinking…"
         orbMode = HolographicHudOrbView.MODE_THINKING
         audioLevel = 0.35f
         val allowFollowUp = orchestrator.permissions.conversationalFollowUp &&
             !clean.lowercase().matches(Regex(".*\\b(?:stop|thanks|thank you|bye|goodbye|cancel|never mind|nevermind)\\b.*"))
-        scope.launch {
+        activeJob = scope.launch {
             val outcome = orchestrator.handlePromptDetailed(clean)
+            if (outcome.badge?.startsWith("APP") == true ||
+                outcome.badge?.startsWith("SETTINGS") == true ||
+                outcome.badge?.startsWith("YOUTUBE") == true ||
+                outcome.badge?.startsWith("MAPS") == true
+            ) {
+                onRequestUnlockForApp()
+            }
             caption = outcome.reply
             subCaption = outcome.badge.orEmpty()
             if (speakOut) {
                 orbMode = HolographicHudOrbView.MODE_SPEAKING
                 audioLevel = 0.55f
-                speech.speak(outcome.reply) {
-                    orbMode = HolographicHudOrbView.MODE_STANDBY
-                    audioLevel = 0f
-                    if (liveTalk) {
-                        pendingAutoRelisten = true
-                    } else if (wakeTriggered && allowFollowUp && !didFollowUp && !showComposer) {
-                        didFollowUp = true
-                        pendingFollowUpListen = true
-                    } else if (wakeTriggered && !showComposer) {
-                        dismissNonce++
+                speech.speakWithBargeIn(
+                    rawText = outcome.reply,
+                    onStopOnly = {
+                        orbMode = HolographicHudOrbView.MODE_STANDBY
+                        audioLevel = 0f
+                        caption = "Paused."
+                        if (wakeTriggered && !showComposer) dismissNonce++
+                    },
+                    onInterruptedListen = {
+                        didFollowUp = false
+                        pendingListenNow = true
+                    },
+                    onInlineCommand = { cmd ->
+                        didFollowUp = false
+                        pendingInlineRun = cmd
+                    },
+                    onDone = {
+                        orbMode = HolographicHudOrbView.MODE_STANDBY
+                        audioLevel = 0f
+                        if (liveTalk) {
+                            pendingAutoRelisten = true
+                        } else if (wakeTriggered && allowFollowUp && !didFollowUp && !showComposer) {
+                            didFollowUp = true
+                            pendingFollowUpListen = true
+                        } else if (wakeTriggered && !showComposer) {
+                            dismissNonce++
+                        }
                     }
-                }
+                )
             } else {
                 orbMode = HolographicHudOrbView.MODE_STANDBY
                 audioLevel = 0f
             }
+        }
+    }
+
+    LaunchedEffect(pendingInlineRun) {
+        val cmd = pendingInlineRun
+        if (!cmd.isNullOrBlank()) {
+            pendingInlineRun = null
+            submit(cmd, speakOut = true)
         }
     }
 
@@ -290,6 +352,13 @@ private fun WindowlessAssistHudScreen(
         }
     }
 
+    LaunchedEffect(pendingListenNow) {
+        if (pendingListenNow) {
+            pendingListenNow = false
+            startListen(isFollowUp = false)
+        }
+    }
+
     LaunchedEffect(pendingAutoRelisten) {
         if (pendingAutoRelisten) {
             pendingAutoRelisten = false
@@ -297,8 +366,9 @@ private fun WindowlessAssistHudScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
-        if (inlineCommand.length >= 3) {
+    LaunchedEffect(retriggerSignal) {
+        didFollowUp = false
+        if (inlineCommand.length >= 2) {
             submit(inlineCommand, speakOut = true)
             return@LaunchedEffect
         }

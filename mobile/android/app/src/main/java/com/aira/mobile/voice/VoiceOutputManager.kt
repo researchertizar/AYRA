@@ -2,6 +2,9 @@ package com.aira.mobile.voice
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
@@ -26,7 +29,9 @@ class VoiceOutputManager(
     private val logger: AiraLogger
 ) {
     private val appContext = context.applicationContext
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var activeFocusRequest: AudioFocusRequest? = null
 
     @Volatile
     private var tts: TextToSpeech? = null
@@ -42,6 +47,10 @@ class VoiceOutputManager(
 
     @Volatile
     var isSpeaking: Boolean = false
+        private set
+
+    @Volatile
+    var currentlySpeakingText: String = ""
         private set
 
     private var pendingOnDone: (() -> Unit)? = null
@@ -164,6 +173,12 @@ class VoiceOutputManager(
                 break
             }
         }
+        instance.setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+        )
         instance.setSpeechRate(1.03f)
         instance.setPitch(0.98f)
     }
@@ -176,6 +191,8 @@ class VoiceOutputManager(
 
             override fun onDone(utteranceId: String?) {
                 isSpeaking = false
+                currentlySpeakingText = ""
+                abandonDuckFocus()
                 val cb = pendingOnDone
                 pendingOnDone = null
                 if (cb != null) mainHandler.post { cb() }
@@ -184,6 +201,8 @@ class VoiceOutputManager(
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
                 isSpeaking = false
+                currentlySpeakingText = ""
+                abandonDuckFocus()
                 val cb = pendingOnDone
                 pendingOnDone = null
                 if (cb != null) mainHandler.post { cb() }
@@ -191,6 +210,8 @@ class VoiceOutputManager(
 
             override fun onError(utteranceId: String?, errorCode: Int) {
                 isSpeaking = false
+                currentlySpeakingText = ""
+                abandonDuckFocus()
                 val cb = pendingOnDone
                 pendingOnDone = null
                 if (cb != null) mainHandler.post { cb() }
@@ -224,9 +245,35 @@ class VoiceOutputManager(
         }
     }
 
+    private fun requestDuckFocus() {
+        try {
+            abandonDuckFocus()
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setOnAudioFocusChangeListener { /* Never crash or steal */ }
+                .build()
+            audioManager.requestAudioFocus(req)
+            activeFocusRequest = req
+        } catch (_: Exception) {}
+    }
+
+    private fun abandonDuckFocus() {
+        try {
+            activeFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+        } catch (_: Exception) {}
+        activeFocusRequest = null
+    }
+
     private fun speakInternal(clean: String, onDone: (() -> Unit)?) {
         pendingOnDone = onDone
+        currentlySpeakingText = clean
         isSpeaking = true
+        requestDuckFocus()
         val res = try {
             tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, UTTERANCE_ID)
         } catch (_: Exception) {
@@ -234,6 +281,8 @@ class VoiceOutputManager(
         }
         if (res != TextToSpeech.SUCCESS) {
             isSpeaking = false
+            currentlySpeakingText = ""
+            abandonDuckFocus()
             pendingOnDone = null
             HudSoundEffects.playAckTick()
             onDone?.let { mainHandler.post { it() } }
@@ -245,6 +294,8 @@ class VoiceOutputManager(
         queuedText = null
         queuedOnDone = null
         isSpeaking = false
+        currentlySpeakingText = ""
+        abandonDuckFocus()
         try {
             tts?.stop()
         } catch (_: Exception) {}

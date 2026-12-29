@@ -33,6 +33,15 @@ object WakePhraseMatcher {
     private val PARTIAL_RE = Regex("\"partial\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"")
     private val TEXT_RE = Regex("\"text\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"")
 
+    private val EXPLICIT_MEDIA_SAFE_TOKENS = setOf(
+        "hey aira",
+        "hey ayra",
+        "hey ayrah",
+        "hey ira",
+        "hey era",
+        "jarvis"
+    )
+
     private val STRICT_TOKENS = setOf(
         "hey aira",
         "hey ayra",
@@ -96,11 +105,16 @@ object WakePhraseMatcher {
 
     /**
      * Checks a Vosk JSON hypothesis against allowed AIRA / AYRA phonetic variants
-     * respecting sensitivity ("strict" | "balanced" | "sensitive").
+     * respecting sensitivity ("strict" | "balanced" | "sensitive") and loudspeaker media playback.
+     *
+     * When `mediaPlayingOnSpeaker == true`, single-word tokens ("aira", "era", "ira", "eyra")
+     * are strictly rejected unless followed by a 2+-word command, preventing video/Reel dialogue
+     * from falsely waking AIRA.
      */
     fun extractWakeMatch(
         voskJson: String,
-        sensitivity: String = "balanced"
+        sensitivity: String = "balanced",
+        mediaPlayingOnSpeaker: Boolean = false
     ): WakeMatchResult? {
         val (raw, isPartial) = extractHypothesis(voskJson)
         if (raw.isEmpty()) return null
@@ -116,11 +130,14 @@ object WakePhraseMatcher {
         val words = cleaned.split(' ').filter { it.isNotEmpty() }
         val collapsedWords = words.map { collapseElongations(it) }
 
-        // Allow exact/contains match on multi-word phrases first, then single tokens
         val allowed = buildList {
-            addAll(STRICT_TOKENS)
-            if (sens != "strict") {
-                addAll(BALANCED_EXTRA_TOKENS)
+            if (mediaPlayingOnSpeaker) {
+                addAll(EXPLICIT_MEDIA_SAFE_TOKENS)
+            } else {
+                addAll(STRICT_TOKENS)
+                if (sens != "strict") {
+                    addAll(BALANCED_EXTRA_TOKENS)
+                }
             }
         }.sortedByDescending { it.length }
 
@@ -130,11 +147,32 @@ object WakePhraseMatcher {
             if (matchStart >= 0) {
                 val afterWords = words.drop(matchStart + phraseParts.size)
                 val cleanTrailing = stripLeadingWakeWords(afterWords, allowed)
+                // Even in quiet rooms, reject bare standalone "era" unless preceded by "hey" or followed by a command
+                if (phrase == "era" && cleanTrailing.isEmpty()) continue
                 return WakeMatchResult(
                     matchedPhrase = phrase,
                     trailingCommand = cleanTrailing.joinToString(" "),
                     isPartial = isPartial
                 )
+            }
+        }
+
+        // During loudspeaker media playback, still allow explicit single wake word + 2-word command ("aira close whatsapp")
+        if (mediaPlayingOnSpeaker) {
+            val strongSingle = listOf("aira", "ayra", "ayrah")
+            for (phrase in strongSingle) {
+                val matchStart = findWordSubsequence(collapsedWords, listOf(phrase))
+                if (matchStart >= 0) {
+                    val afterWords = words.drop(matchStart + 1)
+                    val cleanTrailing = stripLeadingWakeWords(afterWords, strongSingle)
+                    if (cleanTrailing.size >= 2) {
+                        return WakeMatchResult(
+                            matchedPhrase = phrase,
+                            trailingCommand = cleanTrailing.joinToString(" "),
+                            isPartial = isPartial
+                        )
+                    }
+                }
             }
         }
         return null

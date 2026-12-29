@@ -12,8 +12,8 @@ android {
         applicationId = "com.aira.mobile"
         minSdk = 29
         targetSdk = 35
-        versionCode = 5
-        versionName = "4.1.0"
+        versionCode = 6
+        versionName = "4.2.0"
 
         ndk {
             // Optimized for Realme 13 5G (MediaTek Dimensity 6300 ARM64)

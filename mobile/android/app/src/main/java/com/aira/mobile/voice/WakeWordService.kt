@@ -15,6 +15,7 @@ import android.content.pm.ServiceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
@@ -276,6 +277,19 @@ class WakeWordService : Service() {
                         continue
                     }
 
+                    // Yield mic completely to active phone/VoIP calls or other apps recording audio
+                    if (DeviceAudioGuard.isInCallOrCommunication(this) ||
+                        DeviceAudioGuard.isOtherAppRecordingMic(this)
+                    ) {
+                        releaseWakeLock()
+                        try {
+                            Thread.sleep(1000L)
+                        } catch (_: InterruptedException) {
+                            if (stopRequested) break
+                        }
+                        continue
+                    }
+
                     val hasMic = ContextCompat.checkSelfPermission(
                         this,
                         Manifest.permission.RECORD_AUDIO
@@ -296,6 +310,7 @@ class WakeWordService : Service() {
                     }
 
                     var recorder: AudioRecord? = null
+                    var hwAec: AcousticEchoCanceler? = null
                     var hwAgc: AutomaticGainControl? = null
                     var hwNs: NoiseSuppressor? = null
                     try {
@@ -315,6 +330,11 @@ class WakeWordService : Service() {
                             continue
                         }
                         try {
+                            if (AcousticEchoCanceler.isAvailable()) {
+                                hwAec = AcousticEchoCanceler.create(activeRecorder.audioSessionId)?.apply { enabled = true }
+                            }
+                        } catch (_: Throwable) {}
+                        try {
                             if (AutomaticGainControl.isAvailable()) {
                                 hwAgc = AutomaticGainControl.create(activeRecorder.audioSessionId)?.apply { enabled = true }
                             }
@@ -330,9 +350,22 @@ class WakeWordService : Service() {
 
                         val chunk = ShortArray(chunkSize)
                         var pendingWeakAtMs = 0L
+                        var speakerBleedFloorRms = 400f
+                        var yieldLogged = false
 
                         while (!stopRequested && !paused && !arbitrator.wakePausedForForeground) {
                             acquireOrRenewWakeLock()
+                            if (DeviceAudioGuard.isInCallOrCommunication(this) ||
+                                DeviceAudioGuard.isOtherAppRecordingMic(this, activeRecorder.audioSessionId)
+                            ) {
+                                if (!yieldLogged) {
+                                    logger.i("WAKE", "Yielding mic to active call / other app recording")
+                                    yieldLogged = true
+                                }
+                                break
+                            }
+                            yieldLogged = false
+
                             val read = activeRecorder.read(chunk, 0, chunk.size)
                             if (read <= 0) {
                                 Thread.sleep(25L)
@@ -348,16 +381,39 @@ class WakeWordService : Service() {
                                 AiraRuntime.orchestrator(this).permissions.wakeSensitivity
                             } catch (_: Exception) { "balanced" }
 
-                            // Boost quiet/low-volume/distant speech smoothly before recognition
-                            val postAgcRms = agc.process(chunk, read, sensitivity)
+                            val speakerMediaPlaying = DeviceAudioGuard.isDeviceLoudspeakerPlayingMedia(this)
+
+                            // Raw RMS check before AGC so loudspeaker videos/music don't get amplified into false wakes
+                            var rawSumSq = 0.0
+                            for (i in 0 until read) {
+                                val v = chunk[i].toDouble()
+                                rawSumSq += v * v
+                            }
+                            val rawRms = sqrt(rawSumSq / read).toFloat()
+
+                            // Boost quiet/low-volume speech ONLY when loudspeaker media is not actively playing
+                            val postAgcRms = if (speakerMediaPlaying) {
+                                rawRms
+                            } else {
+                                agc.process(chunk, read, sensitivity)
+                            }
 
                             val activeVosk = voskRecognizer
                             if (activeVosk != null) {
                                 val isFinal = activeVosk.acceptWaveForm(chunk, read)
                                 val json = if (isFinal) activeVosk.result else activeVosk.partialResult
-                                val match = WakePhraseMatcher.extractWakeMatch(json, sensitivity)
+                                val match = WakePhraseMatcher.extractWakeMatch(
+                                    voskJson = json,
+                                    sensitivity = sensitivity,
+                                    mediaPlayingOnSpeaker = speakerMediaPlaying
+                                )
                                 if (match != null) {
-                                    // Guard faint single-syllable homophones ("era"/"ira") against random TV noise
+                                    // Loudspeaker video/audio bleed gate: require clear near-field voice above media floor
+                                    if (speakerMediaPlaying && rawRms < maxOf(speakerBleedFloorRms * 2.15f, 1250f)) {
+                                        speakerBleedFloorRms = speakerBleedFloorRms * 0.90f + rawRms * 0.10f
+                                        continue
+                                    }
+                                    // Guard faint single-syllable homophones ("ira"/"eyra") against ambient room noise
                                     val weakSingle = WakePhraseMatcher.isWeakSingleToken(match.matchedPhrase) &&
                                         match.trailingCommand.isEmpty() &&
                                         match.isPartial
@@ -372,7 +428,6 @@ class WakeWordService : Service() {
                                     pulseHaptic()
 
                                     // Zero-gap tail-capture window: stay open briefly for one-breath commands
-                                    // like "ayrah flashlight", "aira lights on", "hey ayra close whatsapp"!
                                     var bestPhrase = match.matchedPhrase
                                     var bestInline = match.trailingCommand
                                     if (!isFinal) {
@@ -383,12 +438,22 @@ class WakeWordService : Service() {
                                             if (elapsedTail >= TAIL_MAX_MS) break
                                             val tRead = activeRecorder.read(chunk, 0, chunk.size)
                                             if (tRead <= 0) continue
-                                            val tRms = agc.process(chunk, tRead, sensitivity)
+                                            val tRms = if (speakerMediaPlaying) {
+                                                var sq = 0.0
+                                                for (k in 0 until tRead) sq += chunk[k].toDouble() * chunk[k].toDouble()
+                                                sqrt(sq / tRead).toFloat()
+                                            } else {
+                                                agc.process(chunk, tRead, sensitivity)
+                                            }
                                             if (tRms > 460f) lastVoiceMs = System.currentTimeMillis()
 
                                             val tFinal = activeVosk.acceptWaveForm(chunk, tRead)
                                             val tJson = if (tFinal) activeVosk.result else activeVosk.partialResult
-                                            val tMatch = WakePhraseMatcher.extractWakeMatch(tJson, sensitivity)
+                                            val tMatch = WakePhraseMatcher.extractWakeMatch(
+                                                voskJson = tJson,
+                                                sensitivity = sensitivity,
+                                                mediaPlayingOnSpeaker = speakerMediaPlaying
+                                            )
                                             if (tMatch != null) {
                                                 bestPhrase = tMatch.matchedPhrase
                                                 if (tMatch.trailingCommand.length >= bestInline.length) {
@@ -406,9 +471,10 @@ class WakeWordService : Service() {
                                     try { activeVosk.reset() } catch (_: Exception) {}
                                     logger.i(
                                         "WAKE",
-                                        "Matched '$bestPhrase' (rms=${postAgcRms.toInt()}, inline='$bestInline')"
+                                        "Matched '$bestPhrase' (rms=${postAgcRms.toInt()}, media=$speakerMediaPlaying, inline='$bestInline')"
                                     )
                                     paused = true
+                                    try { hwAec?.release(); hwAec = null } catch (_: Exception) {}
                                     try { hwAgc?.release(); hwAgc = null } catch (_: Exception) {}
                                     try { hwNs?.release(); hwNs = null } catch (_: Exception) {}
                                     try { activeRecorder.stop() } catch (_: Exception) {}
@@ -419,9 +485,13 @@ class WakeWordService : Service() {
                                     break
                                 } else {
                                     pendingWeakAtMs = 0L
+                                    if (speakerMediaPlaying) {
+                                        speakerBleedFloorRms = speakerBleedFloorRms * 0.90f + rawRms * 0.10f
+                                    }
                                 }
                             } else {
                                 // Bootstrap fallback while 39 MB offline voice pack downloads
+                                if (speakerMediaPlaying) continue
                                 val slice = if (read == chunk.size) chunk else chunk.copyOf(read)
                                 val utterance = segmenter.feed(slice, now) ?: continue
                                 val currentTemplates = templates
@@ -438,6 +508,7 @@ class WakeWordService : Service() {
                                     pulseHaptic()
                                     logger.i("WAKE", "Matched fallback cadence/DTW trigger")
                                     paused = true
+                                    try { hwAec?.release(); hwAec = null } catch (_: Exception) {}
                                     try { hwAgc?.release(); hwAgc = null } catch (_: Exception) {}
                                     try { hwNs?.release(); hwNs = null } catch (_: Exception) {}
                                     try { activeRecorder.stop() } catch (_: Exception) {}
@@ -458,6 +529,7 @@ class WakeWordService : Service() {
                         logger.w("WAKE", "Audio loop transient error: ${exc.message}")
                         try { Thread.sleep(280L) } catch (_: InterruptedException) {}
                     } finally {
+                        try { hwAec?.release() } catch (_: Exception) {}
                         try { hwAgc?.release() } catch (_: Exception) {}
                         try { hwNs?.release() } catch (_: Exception) {}
                         try { recorder?.stop() } catch (_: Exception) {}

@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import androidx.core.content.ContextCompat
@@ -210,6 +211,16 @@ class OfflineSpeechManager(
         }
     }
 
+    fun createBargeInRecognizer(): Recognizer? {
+        val model = getOrLoadModelBlocking() ?: return null
+        return try {
+            Recognizer(model, WakePhraseEngine.SAMPLE_RATE.toFloat(), VoiceBargeInFilter.BARGE_IN_GRAMMAR_JSON)
+        } catch (exc: Throwable) {
+            logger.w("VOSK", "Failed to create barge-in recognizer: ${exc.message}")
+            null
+        }
+    }
+
     /**
      * Captures one spoken command 100% offline using Vosk free-form recognizer.
      * Caller must acquire AudioArbitrator first.
@@ -245,6 +256,7 @@ class OfflineSpeechManager(
         ).coerceAtLeast(chunkSize * 4)
 
         var recorder: AudioRecord? = null
+        var hwAec: AcousticEchoCanceler? = null
         var hwAgc: AutomaticGainControl? = null
         var hwNs: NoiseSuppressor? = null
         val agcProcessor = AudioSignalProcessor()
@@ -259,6 +271,11 @@ class OfflineSpeechManager(
             if (recorder.state != AudioRecord.STATE_INITIALIZED) {
                 return@withContext Result.failure(IllegalStateException("Microphone is currently unavailable."))
             }
+            try {
+                if (AcousticEchoCanceler.isAvailable()) {
+                    hwAec = AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true }
+                }
+            } catch (_: Throwable) {}
             try {
                 if (AutomaticGainControl.isAvailable()) {
                     hwAgc = AutomaticGainControl.create(recorder.audioSessionId)?.apply { enabled = true }
@@ -327,6 +344,7 @@ class OfflineSpeechManager(
             Result.failure(exc)
         } finally {
             onRms(0f)
+            try { hwAec?.release() } catch (_: Exception) {}
             try { hwAgc?.release() } catch (_: Exception) {}
             try { hwNs?.release() } catch (_: Exception) {}
             try { recorder?.stop() } catch (_: Exception) {}

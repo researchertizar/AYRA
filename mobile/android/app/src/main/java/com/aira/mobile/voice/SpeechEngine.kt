@@ -40,6 +40,7 @@ class SpeechEngine(context: Context) {
     private val logger = AiraRuntime.logger(appContext)
     private val offlineSpeech = AiraRuntime.offlineSpeech(appContext)
     private val voiceOut = AiraRuntime.voiceOut(appContext)
+    private val bargeInMonitor = VoiceBargeInMonitor(appContext, voiceOut, offlineSpeech, logger)
     private var hostContext: Context = context
     private var recognizer: SpeechRecognizer? = null
     private var listenJob: Job? = null
@@ -54,10 +55,46 @@ class SpeechEngine(context: Context) {
     }
 
     fun speak(rawText: String, onDone: (() -> Unit)? = null) {
+        bargeInMonitor.stop()
         voiceOut.speak(rawText, onDone)
     }
 
+    /**
+     * Speaks a reply with real-time hands-free Voice Barge-In enabled:
+     * if the user starts talking mid-sentence, AIRA stops speaking immediately,
+     * listens to them, and executes the new request!
+     */
+    fun speakWithBargeIn(
+        rawText: String,
+        onStopOnly: () -> Unit = {},
+        onInterruptedListen: () -> Unit,
+        onInlineCommand: (String) -> Unit,
+        onDone: () -> Unit
+    ) {
+        bargeInMonitor.stop()
+        var interrupted = false
+        voiceOut.speak(rawText) {
+            bargeInMonitor.stop()
+            if (!interrupted) onDone()
+        }
+        bargeInMonitor.start(
+            onStopOnly = {
+                interrupted = true
+                onStopOnly()
+            },
+            onInterruptToListen = {
+                interrupted = true
+                onInterruptedListen()
+            },
+            onInlineCommand = { cmd ->
+                interrupted = true
+                onInlineCommand(cmd)
+            }
+        )
+    }
+
     fun stopSpeaking() {
+        bargeInMonitor.stop()
         voiceOut.stop()
     }
 
@@ -115,8 +152,12 @@ class SpeechEngine(context: Context) {
             destroyRecognizerNow()
             delay(85L)
 
-            val shouldPreferOffline = preferOffline || !isInternetAvailable() || isDeviceLocked()
+            val mediaPlaying = DeviceAudioGuard.isDeviceMediaPlaying(appContext)
+            val shouldPreferOffline = preferOffline || !isInternetAvailable() || isDeviceLocked() || mediaPlaying
             if (shouldPreferOffline && offlineSpeech.isReady) {
+                if (mediaPlaying) {
+                    logger.i("AUDIO", "Device media playing — using zero-focus offline Vosk so audio won't pause")
+                }
                 runOfflineFallback(onResult, onError, onPartial, onRms, onSilentTimeout)
                 return@launch
             }
@@ -343,6 +384,7 @@ class SpeechEngine(context: Context) {
     }
 
     fun destroy() {
+        bargeInMonitor.stop()
         cancelListening()
         scope.cancel()
         systemRecognizerLauncher = null
