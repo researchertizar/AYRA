@@ -840,20 +840,20 @@ private fun ActionsHubScreen(
         item {
             SectionCard(title = "Device & Hardware") {
                 ActionGridRow(
-                    left = ActionTile("Flashlight On", AiraIcons.BoltFlash) { onRunInAssistant("turn on flashlight") },
-                    right = ActionTile("Flashlight Off", AiraIcons.Close) { onRunInAssistant("turn off flashlight") }
+                    left = { ActionTile("Flashlight On", AiraIcons.BoltFlash) { onRunInAssistant("turn on flashlight") } },
+                    right = { ActionTile("Flashlight Off", AiraIcons.Close) { onRunInAssistant("turn off flashlight") } }
                 )
                 ActionGridRow(
-                    left = ActionTile("Wi-Fi Panel", AiraIcons.GlobeSearch) { onRunInAssistant("open wifi settings") },
-                    right = ActionTile("Bluetooth", AiraIcons.Sliders) { onRunInAssistant("open bluetooth settings") }
+                    left = { ActionTile("Wi-Fi Panel", AiraIcons.GlobeSearch) { onRunInAssistant("open wifi settings") } },
+                    right = { ActionTile("Bluetooth", AiraIcons.Sliders) { onRunInAssistant("open bluetooth settings") } }
                 )
                 ActionGridRow(
-                    left = ActionTile("Camera", AiraIcons.SparkleEye) { onRunInAssistant("open camera") },
-                    right = ActionTile("Screenshot", AiraIcons.LayersHud) { onRunInAssistant("take a screenshot") }
+                    left = { ActionTile("Camera", AiraIcons.SparkleEye) { onRunInAssistant("open camera") } },
+                    right = { ActionTile("Screenshot", AiraIcons.LayersHud) { onRunInAssistant("take a screenshot") } }
                 )
                 ActionGridRow(
-                    left = ActionTile("Volume Up", AiraIcons.VolumeUp) { onRunInAssistant("volume up") },
-                    right = ActionTile("Battery & RAM", AiraIcons.CpuBrain) { onRunInAssistant("check battery") }
+                    left = { ActionTile("Volume Up", AiraIcons.VolumeUp) { onRunInAssistant("volume up") } },
+                    right = { ActionTile("Battery & RAM", AiraIcons.CpuBrain) { onRunInAssistant("check battery") } }
                 )
             }
         }
@@ -862,12 +862,12 @@ private fun ActionsHubScreen(
         item {
             SectionCard(title = "Screen Intelligence (Offline)") {
                 ActionGridRow(
-                    left = ActionTile("Read Screen", AiraIcons.SparkleEye) { onRunInAssistant("what's on my screen?") },
-                    right = ActionTile("Notifications", AiraIcons.LayersHud) { onRunInAssistant("show notifications") }
+                    left = { ActionTile("Read Screen", AiraIcons.SparkleEye) { onRunInAssistant("what's on my screen?") } },
+                    right = { ActionTile("Notifications", AiraIcons.LayersHud) { onRunInAssistant("show notifications") } }
                 )
                 ActionGridRow(
-                    left = ActionTile("Scroll Down", AiraIcons.Download) { onRunInAssistant("scroll down") },
-                    right = ActionTile("Go Home", AiraIcons.GridActions) { onRunInAssistant("go home") }
+                    left = { ActionTile("Scroll Down", AiraIcons.Download) { onRunInAssistant("scroll down") } },
+                    right = { ActionTile("Go Home", AiraIcons.GridActions) { onRunInAssistant("go home") } }
                 )
             }
         }
@@ -930,12 +930,12 @@ private fun ActionsHubScreen(
         item {
             SectionCard(title = "Media, Timers & Local Memory") {
                 ActionGridRow(
-                    left = ActionTile("Play / Pause", AiraIcons.PlayPause) { onRunInAssistant("play pause") },
-                    right = ActionTile("Next Track", AiraIcons.SkipNext) { onRunInAssistant("next track") }
+                    left = { ActionTile("Play / Pause", AiraIcons.PlayPause) { onRunInAssistant("play pause") } },
+                    right = { ActionTile("Next Track", AiraIcons.SkipNext) { onRunInAssistant("next track") } }
                 )
                 ActionGridRow(
-                    left = ActionTile("5 Min Timer", AiraIcons.ClockTimer) { onRunInAssistant("set timer for 5 minutes") },
-                    right = ActionTile("10 Min Timer", AiraIcons.ClockTimer) { onRunInAssistant("set timer for 10 minutes") }
+                    left = { ActionTile("5 Min Timer", AiraIcons.ClockTimer) { onRunInAssistant("set timer for 5 minutes") } },
+                    right = { ActionTile("10 Min Timer", AiraIcons.ClockTimer) { onRunInAssistant("set timer for 10 minutes") } }
                 )
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
@@ -1273,7 +1273,7 @@ private fun ModelsStudioScreen(orchestrator: AiraOrchestrator) {
                                             val doneMb = prog.downloadedBytes / (1024 * 1024)
                                             val totalMb = prog.totalBytes / (1024 * 1024)
                                             val speedTxt = String.format(Locale.getDefault(), "%.1f MB/s", prog.speedMbps)
-                                            launch(Dispatchers.Main) {
+                                            scope.launch(Dispatchers.Main) {
                                                 downloadProgress = prog.progress
                                                 downloadMeta = "$doneMb / $totalMb MB · $speedTxt"
                                             }
