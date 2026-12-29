@@ -6,6 +6,7 @@ import com.aira.mobile.voice.WakeTemplateStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -65,7 +66,7 @@ class WakePhraseEngineTest {
             val loaded = WakeTemplateStore.loadTemplates(tmp)
             assertEquals(1, loaded.size)
             assertEquals(tpl.size, loaded[0].size)
-            assertEquals(tpl[0][0], loaded[0][0], 0.0001f)
+            assertEquals(tpl[0][0].toDouble(), loaded[0][0][0].toDouble(), 0.0001)
         } finally {
             tmp.delete()
         }
@@ -77,7 +78,7 @@ class WakePhraseEngineTest {
         val silence = ShortArray(1600) { 0 }
         val speechChunk = ShortArray(1600) { i -> (sin(2.0 * PI * 440.0 * i / 16000.0) * 5000.0).toInt().toShort() }
 
-        assertEquals(null, seg.feed(silence, 0L))
+        assertNull(seg.feed(silence, 0L))
         var emitted: ShortArray? = null
         repeat(6) { idx ->
             emitted = seg.feed(speechChunk, (idx + 1) * 100L) ?: emitted
