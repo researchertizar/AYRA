@@ -43,7 +43,7 @@ jobs:
           RC=$?
           cat gradle-test.log
           if [ $RC -ne 0 ]; then
-            python3 -c 'import re; lines=open("gradle-test.log",errors="replace").read().splitlines(); hits=[l for l in lines if re.search(r"(^e:\s|FAILED|AssertionError|Exception:|What went wrong|^>\s)",l)]; [print("::error title=GradleTest::"+h.replace("%","%25").replace("\r","").replace("\n"," ")) for h in (hits or lines[-8:])[:8]]'
+            python3 -c 'import re; lines=open("gradle-test.log",errors="replace").read().splitlines(); hits=[l for l in lines if not l.startswith("> Task") and re.search(r"(^e:\s|FAILED|AssertionError|Exception:|Execution failed|What went wrong|BUILD FAILED)",l)]; [print("::error title=GradleTest::"+h.replace("%","%25").replace("\r","").replace("\n"," ")) for h in (hits[-8:] or lines[-8:])]'
             exit $RC
           fi
 
@@ -55,7 +55,7 @@ jobs:
           RC=$?
           cat gradle-release.log
           if [ $RC -ne 0 ]; then
-            python3 -c 'import re; lines=open("gradle-release.log",errors="replace").read().splitlines(); hits=[l for l in lines if re.search(r"(^e:\s|Error:|Execution failed|Exception:|What went wrong|^>\s)",l)]; [print("::error title=GradleRelease::"+h.replace("%","%25").replace("\r","").replace("\n"," ")) for h in (hits or lines[-8:])[:8]]'
+            python3 -c 'import re; lines=open("gradle-release.log",errors="replace").read().splitlines(); hits=[l for l in lines if not l.startswith("> Task") and re.search(r"(^e:\s|Error:|Execution failed|Exception:|What went wrong|BUILD FAILED)",l)]; [print("::error title=GradleRelease::"+h.replace("%","%25").replace("\r","").replace("\n"," ")) for h in (hits[-8:] or lines[-8:])]'
             exit $RC
           fi
           ls -lh app/build/outputs/apk/release/app-release.apk
