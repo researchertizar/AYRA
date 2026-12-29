@@ -109,6 +109,8 @@ import com.aira.mobile.ui.HistoryAndLogsScreen
 import com.aira.mobile.ui.VoiceReactorCore
 import com.aira.mobile.ui.VoiceUiState
 import com.aira.mobile.ui.airaPressScale
+import com.aira.mobile.voice.NeuralVoiceManager
+import com.aira.mobile.voice.NeuralVoiceState
 import com.aira.mobile.voice.OfflineVoiceState
 import com.aira.mobile.voice.SpeechEngine
 import com.aira.mobile.voice.WakePhraseEngine
@@ -155,8 +157,9 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             attachContext(this@MainActivity)
             systemRecognizerLauncher = { intent -> systemVoiceLauncher.launch(intent) }
         }
-        // Warm singleton TTS engine + optional local LLM right on app launch
+        // Warm singleton Neural TTS + system TTS fallback + optional local LLM right on app launch
         AiraRuntime.voiceOut(this)
+        AiraRuntime.neuralVoice(this).ensureVoicePackAsync()
         orchestrator.resolvePreferredModel()?.let { model ->
             orchestrator.llm.prewarmModelAsync(model)
         }
@@ -1282,6 +1285,9 @@ private fun ControlCenterScreen(
     var wakeOn by remember(refreshTick) { mutableStateOf(WakeWordService.isRunning) }
     val offlineSpeech = remember { AiraRuntime.offlineSpeech(context) }
     val offlineState by offlineSpeech.state.collectAsState()
+    val neuralVoice = remember { AiraRuntime.neuralVoice(context) }
+    val neuralState by neuralVoice.state.collectAsState()
+    var selectedVoicePreset by remember { mutableStateOf(orchestrator.permissions.neuralVoiceId) }
     val voiceOut = remember { AiraRuntime.voiceOut(context) }
     val ttsStatus by voiceOut.statusLabel.collectAsState()
     var followUpEnabled by remember { mutableStateOf(orchestrator.permissions.conversationalFollowUp) }
@@ -1321,6 +1327,12 @@ private fun ControlCenterScreen(
                     Text("Control & Wake", color = AiraColors.InkPrimary, fontSize = 21.sp, fontWeight = FontWeight.Bold)
                     Text("$coreReady of 5 Realme capabilities ready", color = AiraColors.ArcCyanBright, fontSize = 12.sp)
                 }
+                HeaderPill("Stop All", active = true, activeColor = AiraColors.CoralAlert) {
+                    AiraRuntime.emergencyStopAll(context)
+                    wakeOn = false
+                    Toast.makeText(context, "Stopped wake, mic, HUD & voice.", Toast.LENGTH_SHORT).show()
+                }
+                Spacer(modifier = Modifier.width(6.dp))
                 HeaderPill("Test HUD", active = true, activeColor = AiraColors.ArcCyan, onClick = onOpenHud)
             }
         }
@@ -1500,9 +1512,71 @@ private fun ControlCenterScreen(
         // Voice Output (TTS) & Creator Identity Card
         item {
             SectionCard(title = "Voice Output & Identity") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(AiraColors.SlateElevated)
+                        .border(
+                            1.dp,
+                            if (neuralState is NeuralVoiceState.Ready) AiraColors.EmeraldOk.copy(alpha = 0.45f) else AiraColors.ArcCyan.copy(alpha = 0.4f),
+                            RoundedCornerShape(12.dp)
+                        )
+                        .padding(11.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    when (val nst = neuralState) {
+                        is NeuralVoiceState.Ready -> {
+                            val preset = NeuralVoiceManager.presetById(nst.presetId)
+                            Text("Built-In Neural Voice Ready · ${preset.shortLabel}", color = AiraColors.EmeraldOk, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                            Text("100% offline Sherpa-ONNX neural voice — works with zero Android system TTS installed.", color = AiraColors.InkSecondary, fontSize = 11.sp)
+                        }
+                        is NeuralVoiceState.Downloading -> {
+                            Text("Downloading 20 MB Offline Neural Voice (${nst.detail})…", color = AiraColors.ArcCyanBright, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            LinearProgressIndicator(
+                                progress = { nst.progress },
+                                color = AiraColors.ArcCyan,
+                                trackColor = AiraColors.SlateSurface,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        is NeuralVoiceState.Error -> {
+                            Text(nst.message, color = AiraColors.CoralAlert, fontSize = 11.5.sp)
+                            HeaderPill("Retry 20 MB Neural Voice", active = true, activeColor = AiraColors.ArcCyan) {
+                                neuralVoice.ensureVoicePackAsync(selectedVoicePreset)
+                            }
+                        }
+                        NeuralVoiceState.NotInstalled -> {
+                            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Built-In Offline Neural Voice (20 MB)", color = AiraColors.InkPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                                    Text("Self-contained voice engine — no Google TTS service needed.", color = AiraColors.InkSecondary, fontSize = 11.sp)
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                HeaderPill("Download", active = true, activeColor = AiraColors.ArcCyan) {
+                                    neuralVoice.ensureVoicePackAsync(selectedVoicePreset)
+                                }
+                            }
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        NeuralVoiceManager.PRESETS.forEach { preset ->
+                            HeaderPill(
+                                label = preset.shortLabel,
+                                active = selectedVoicePreset == preset.id,
+                                activeColor = AiraColors.ArcCyan
+                            ) {
+                                selectedVoicePreset = preset.id
+                                neuralVoice.selectPreset(preset.id)
+                            }
+                        }
+                    }
+                }
+
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Spoken Voice (TTS)", color = AiraColors.InkPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                        Text("Spoken Voice Status", color = AiraColors.InkPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
                         Text(
                             ttsStatus,
                             color = if (voiceOut.ready) AiraColors.EmeraldOk else AiraColors.AmberCaution,
@@ -1510,10 +1584,10 @@ private fun ControlCenterScreen(
                         )
                     }
                     HeaderPill("Test", active = voiceOut.ready, activeColor = AiraColors.ArcCyan) {
-                        voiceOut.speak("Hey $creatorName, my voice engine is online and ready.")
+                        voiceOut.speak("Hey $creatorName, my offline neural voice is active and ready.")
                     }
                     Spacer(modifier = Modifier.width(6.dp))
-                    HeaderPill("Fix TTS", active = false, activeColor = AiraColors.AmberCaution) {
+                    HeaderPill("System TTS", active = false, activeColor = AiraColors.AmberCaution) {
                         voiceOut.retryInit()
                         openSettingsSafely(context, Intent("com.android.settings.TTS_SETTINGS"))
                     }

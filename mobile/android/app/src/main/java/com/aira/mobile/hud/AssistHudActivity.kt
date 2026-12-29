@@ -235,6 +235,7 @@ private fun WindowlessAssistHudScreen(
     var subCaption by remember { mutableStateOf("") }
     var draft by remember { mutableStateOf("") }
     var dismissNonce by remember { mutableStateOf(0) }
+    var dismissHoldMs by remember { mutableStateOf(3_200L) }
     var didFollowUp by remember { mutableStateOf(false) }
     var pendingFollowUpListen by remember { mutableStateOf(false) }
     var pendingListenNow by remember { mutableStateOf(false) }
@@ -254,13 +255,15 @@ private fun WindowlessAssistHudScreen(
             !clean.lowercase().matches(Regex(".*\\b(?:stop|thanks|thank you|bye|goodbye|cancel|never mind|nevermind)\\b.*"))
         activeJob = scope.launch {
             val outcome = orchestrator.handlePromptDetailed(clean)
-            if (outcome.badge?.startsWith("APP") == true ||
+            if (outcome.launchesExternalUi ||
+                outcome.badge?.startsWith("APP") == true ||
                 outcome.badge?.startsWith("SETTINGS") == true ||
                 outcome.badge?.startsWith("YOUTUBE") == true ||
                 outcome.badge?.startsWith("MAPS") == true
             ) {
                 onRequestUnlockForApp()
             }
+            val shouldFollowUp = allowFollowUp && !outcome.launchesExternalUi
             caption = outcome.reply
             subCaption = outcome.badge.orEmpty()
             if (speakOut) {
@@ -272,7 +275,10 @@ private fun WindowlessAssistHudScreen(
                         orbMode = HolographicHudOrbView.MODE_STANDBY
                         audioLevel = 0f
                         caption = "Paused."
-                        if (wakeTriggered && !showComposer) dismissNonce++
+                        if (wakeTriggered && !showComposer) {
+                            dismissHoldMs = 2_200L
+                            dismissNonce++
+                        }
                     },
                     onInterruptedListen = {
                         didFollowUp = false
@@ -287,10 +293,11 @@ private fun WindowlessAssistHudScreen(
                         audioLevel = 0f
                         if (liveTalk) {
                             pendingAutoRelisten = true
-                        } else if (wakeTriggered && allowFollowUp && !didFollowUp && !showComposer) {
+                        } else if (wakeTriggered && shouldFollowUp && !didFollowUp && !showComposer) {
                             didFollowUp = true
                             pendingFollowUpListen = true
-                        } else if (wakeTriggered && !showComposer) {
+                        } else if ((wakeTriggered || outcome.launchesExternalUi) && !showComposer) {
+                            dismissHoldMs = if (outcome.launchesExternalUi) 1_200L else 2_800L
                             dismissNonce++
                         }
                     }
@@ -335,6 +342,7 @@ private fun WindowlessAssistHudScreen(
     LaunchedEffect(pendingFollowUpListen) {
         if (pendingFollowUpListen) {
             pendingFollowUpListen = false
+            delay(280L)
             startListen(isFollowUp = true)
         }
     }
@@ -345,7 +353,7 @@ private fun WindowlessAssistHudScreen(
 
     LaunchedEffect(dismissNonce) {
         if (dismissNonce > 0) {
-            delay(3_200L)
+            delay(dismissHoldMs)
             if (!liveTalk && !showComposer && orbMode == HolographicHudOrbView.MODE_STANDBY) {
                 onDismiss()
             }
@@ -362,6 +370,7 @@ private fun WindowlessAssistHudScreen(
     LaunchedEffect(pendingAutoRelisten) {
         if (pendingAutoRelisten) {
             pendingAutoRelisten = false
+            delay(280L)
             startListen()
         }
     }

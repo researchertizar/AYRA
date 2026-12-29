@@ -125,15 +125,21 @@ object ModelDownloader {
     ): Pair<HttpURLConnection, Int> {
         var currentUrl = startUrl
         repeat(MAX_REDIRECTS) {
-            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+            val parsed = URL(currentUrl)
+            if (!parsed.protocol.equals("https", ignoreCase = true)) {
+                throw SecurityException("Insecure model download URL rejected (${parsed.protocol}).")
+            }
+            val sameHostAsStart = parsed.host.equals(URL(startUrl).host, ignoreCase = true)
+            val conn = (parsed.openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 connectTimeout = 20_000
                 readTimeout = 35_000
-                setRequestProperty("User-Agent", "AIRA-Mobile/2.0 (Android)")
+                setRequestProperty("User-Agent", "AIRA-Mobile/4.3 (Android)")
                 if (rangeStart > 0L) {
                     setRequestProperty("Range", "bytes=$rangeStart-")
                 }
-                if (!bearerToken.isNullOrBlank()) {
+                // Only forward bearer token to the original host, never to third-party CDN redirect targets
+                if (!bearerToken.isNullOrBlank() && sameHostAsStart) {
                     setRequestProperty("Authorization", "Bearer $bearerToken")
                 }
             }
@@ -144,7 +150,11 @@ object ModelDownloader {
                 if (loc.isNullOrBlank()) {
                     throw IllegalStateException("Redirect missing Location header (HTTP $code)")
                 }
-                currentUrl = URL(URL(currentUrl), loc).toString()
+                val next = URL(parsed, loc)
+                if (!next.protocol.equals("https", ignoreCase = true)) {
+                    throw SecurityException("Insecure redirect rejected (${next.protocol}).")
+                }
+                currentUrl = next.toString()
             } else {
                 return conn to code
             }

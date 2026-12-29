@@ -64,14 +64,35 @@ class AiraLogger(
 
     fun e(tag: String, message: String, err: Throwable? = null) = write(LogLevel.ERROR, tag, message, err)
 
+    fun installGlobalCrashHandler() {
+        synchronized(Companion) {
+            if (crashHandlerInstalled) return
+            val previous = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+                try {
+                    e("CRASH", "Uncaught exception on thread '${thread.name}'", throwable)
+                } catch (_: Throwable) {
+                    // Best effort disk flush before delegating
+                } finally {
+                    previous?.uncaughtException(thread, throwable)
+                }
+            }
+            crashHandlerInstalled = true
+        }
+    }
+
     private fun write(level: LogLevel, tag: String, message: String, err: Throwable?) {
         val cleanTag = tag.trim().uppercase(Locale.US).ifEmpty { "AIRA" }
-        val fullMsg = if (err != null) {
+        val rawFullMsg = if (err != null) {
             val detail = err.stackTraceToString().lineSequence().take(12).joinToString(" | ")
             "$message :: $detail"
         } else {
             message
-        }.replace('\r', ' ').replace('\n', ' ').take(MAX_LINE_LEN)
+        }
+        val fullMsg = redactSecrets(rawFullMsg)
+            .replace('\r', ' ')
+            .replace('\n', ' ')
+            .take(MAX_LINE_LEN)
 
         val record = LogRecord(
             timestampMs = System.currentTimeMillis(),
@@ -151,6 +172,23 @@ class AiraLogger(
         const val DEFAULT_MAX_BYTES = 1_500_000L
         const val DEFAULT_RING_SIZE = 400
         private const val MAX_LINE_LEN = 1200
+
+        @Volatile
+        private var crashHandlerInstalled = false
+
+        private val SK_KEY_RE = Regex("\\bsk-[A-Za-z0-9_-]{16,}\\b")
+        private val AIZA_KEY_RE = Regex("\\bAIza[0-9A-Za-z_-]{20,}\\b")
+        private val BEARER_TOKEN_RE = Regex("(?i)\\bbearer\\s+[A-Za-z0-9._\\-]{16,}\\b")
+
+        /**
+         * Masks API keys and bearer tokens before storing log lines in memory or on disk.
+         */
+        fun redactSecrets(input: String): String {
+            var masked = SK_KEY_RE.replace(input, "[REDACTED]")
+            masked = AIZA_KEY_RE.replace(masked, "[REDACTED]")
+            masked = BEARER_TOKEN_RE.replace(masked, "Bearer [REDACTED]")
+            return masked
+        }
 
         private val PROTO_STATUS_RE = Regex("\\[type\\.googleapis\\.com/[^\\]]*\\]?", RegexOption.IGNORE_CASE)
         private val HEX_ESCAPE_RE = Regex("(?:\\\\x[0-9a-fA-F]{2})+")

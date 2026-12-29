@@ -96,10 +96,19 @@ class OfflineSpeechManager(
             logger.i("VOICE_PACK", "Starting 39 MB offline voice pack download…")
             _state.value = OfflineVoiceState.Downloading(0.02f, "Connecting…")
 
-            val conn = (URL(MODEL_URL).openConnection() as HttpURLConnection).apply {
+            val initialUrl = URL(MODEL_URL)
+            if (initialUrl.protocol.lowercase(Locale.US) != "https") {
+                throw SecurityException("Insecure voice pack URL rejected.")
+            }
+            val conn = (initialUrl.openConnection() as HttpURLConnection).apply {
                 connectTimeout = 20_000
                 readTimeout = 30_000
                 instanceFollowRedirects = true
+            }
+            conn.connect()
+            if (conn.url.protocol.lowercase(Locale.US) != "https") {
+                conn.disconnect()
+                throw SecurityException("Insecure redirect rejected during voice pack download.")
             }
             val total = conn.contentLengthLong.takeIf { it > 0L } ?: EXPECTED_ZIP_BYTES
             var downloaded = 0L

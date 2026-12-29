@@ -10,40 +10,53 @@ import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import com.aira.mobile.diagnostics.AiraLogger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 /**
- * Process-wide singleton TTS manager built specifically for Android 14–16 & ColorOS/Realme UI.
+ * Process-wide Dual-Engine Voice Output Synthesizer for Android 14–16 & ColorOS / Realme UI:
  *
- * Root cause fixed: the 2-arg `TextToSpeech(ctx, listener)` constructor binds ColorOS's broken
- * default stub (returning status=-1 in 15ms) even when Google Speech Services (`com.google.android.tts`)
- * is installed and healthy. This class discovers every `TTS_SERVICE` package on the device and
- * cascades initialization across `com.google.android.tts` -> `com.google.android.apps.speechservices`
- * -> discovered OEM engines -> system default.
+ * 1. Primary Engine: `NeuralVoiceManager` (Sherpa-ONNX + Piper VITS INT8 offline neural voice).
+ *    Works 100% offline even when the phone has ZERO Android system `TTS_SERVICE` installed
+ *    (`Discovered TTS engines: none`).
+ * 2. Fallback Engine: Android `TextToSpeech` cascade (`com.google.android.tts` ->
+ *    `com.google.android.apps.speechservices` -> OEM engines -> system default), used immediately
+ *    if available while the one-time 20 MB neural voice pack finishes downloading.
+ * 3. Zero Binder Spam & Safe Read Hold: once system TTS candidates have been probed and none exist,
+ *    never re-probes on every utterance; holds captions for 1.15s before `onDone` while downloading.
  */
 class VoiceOutputManager(
     context: Context,
-    private val logger: AiraLogger
+    private val logger: AiraLogger,
+    val neuralVoice: NeuralVoiceManager = NeuralVoiceManager(context, logger)
 ) {
     private val appContext = context.applicationContext
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val observerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var activeFocusRequest: AudioFocusRequest? = null
+    private var silentHoldRunnable: Runnable? = null
 
     @Volatile
     private var tts: TextToSpeech? = null
 
     @Volatile
-    private var isReady: Boolean = false
+    private var isSystemTtsReady: Boolean = false
 
     @Volatile
-    private var isInitializing: Boolean = false
+    private var isInitializingSystemTts: Boolean = false
 
     @Volatile
-    private var activeEngine: String? = null
+    private var systemTtsExhausted: Boolean = false
+
+    @Volatile
+    private var activeSystemEngine: String? = null
 
     @Volatile
     var isSpeaking: Boolean = false
@@ -61,13 +74,38 @@ class VoiceOutputManager(
     val statusLabel: StateFlow<String> = _statusLabel.asStateFlow()
 
     val ready: Boolean
-        get() = isReady
+        get() = neuralVoice.isReady || isSystemTtsReady
 
     val engineName: String
-        get() = activeEngine ?: "Unavailable"
+        get() = when {
+            neuralVoice.isReady -> neuralVoice.currentPreset.shortLabel
+            isSystemTtsReady -> activeSystemEngine ?: "System TTS"
+            else -> "Setting up Neural Voice…"
+        }
 
     init {
+        neuralVoice.ensureVoicePackAsync()
+        observerScope.launch {
+            neuralVoice.state.collect { nState ->
+                refreshStatusLabel(nState)
+            }
+        }
         mainHandler.post { initCascade(0, buildCandidateList()) }
+    }
+
+    private fun refreshStatusLabel(nState: NeuralVoiceState = neuralVoice.state.value) {
+        _statusLabel.value = when (nState) {
+            is NeuralVoiceState.Ready -> "Ready · ${NeuralVoiceManager.presetById(nState.presetId).shortLabel} (Offline)"
+            is NeuralVoiceState.Downloading ->
+                if (isSystemTtsReady) "Ready ($activeSystemEngine) · Downloading Neural Voice (${nState.detail})"
+                else "Downloading 20 MB Neural Voice (${nState.detail})…"
+            is NeuralVoiceState.Error ->
+                if (isSystemTtsReady) "Ready ($activeSystemEngine)"
+                else nState.message
+            NeuralVoiceState.NotInstalled ->
+                if (isSystemTtsReady) "Ready ($activeSystemEngine)"
+                else "Neural Voice not downloaded yet — tap Download below"
+        }
     }
 
     private fun buildCandidateList(): List<String?> {
@@ -82,30 +120,34 @@ class VoiceOutputManager(
         logger.i("TTS", "Discovered TTS engines: ${if (discovered.isEmpty()) "none" else discovered.joinToString()}")
 
         val ordered = LinkedHashSet<String?>()
-        // Always try Google Speech Services first on Realme/ColorOS
         ordered.add("com.google.android.tts")
         ordered.add("com.google.android.apps.speechservices")
         discovered.forEach { ordered.add(it) }
-        // System default as final fallback
         ordered.add(null)
         return ordered.toList()
     }
 
     private fun initCascade(index: Int, candidates: List<String?>) {
         if (index >= candidates.size) {
-            isInitializing = false
-            isReady = false
-            activeEngine = null
-            _statusLabel.value = "No voice engine ready — tap Fix Voice Output in Control"
-            logger.w("TTS", "All TTS engine candidates failed (tried ${candidates.size})")
+            isInitializingSystemTts = false
+            isSystemTtsReady = false
+            systemTtsExhausted = true
+            activeSystemEngine = null
+            logger.i("TTS", "No Android system TTS installed — using built-in Sherpa-ONNX Neural Voice")
+            refreshStatusLabel()
+            val pending = queuedText
             val cb = queuedOnDone
             queuedText = null
             queuedOnDone = null
-            cb?.let { mainHandler.post { it() } }
+            if (!pending.isNullOrBlank()) {
+                speak(pending, cb)
+            } else {
+                cb?.let { mainHandler.postDelayed(it, SILENT_CAPTION_HOLD_MS) }
+            }
             return
         }
 
-        isInitializing = true
+        isInitializingSystemTts = true
         val pkg = candidates[index]
         val label = pkg ?: "system-default"
         try {
@@ -123,21 +165,21 @@ class VoiceOutputManager(
                     }
                     configureLanguage(instance)
                     attachProgressListener(instance)
-                    isReady = true
-                    isInitializing = false
-                    activeEngine = label
-                    _statusLabel.value = "Ready ($label)"
-                    logger.i("TTS", "Voice engine ready: $label (lang=${instance.voice?.locale ?: instance.language})")
+                    isSystemTtsReady = true
+                    isInitializingSystemTts = false
+                    systemTtsExhausted = false
+                    activeSystemEngine = label
+                    refreshStatusLabel()
+                    logger.i("TTS", "System TTS engine ready: $label (lang=${instance.voice?.locale ?: instance.language})")
 
                     val pending = queuedText
                     val pendingCb = queuedOnDone
                     queuedText = null
                     queuedOnDone = null
                     if (!pending.isNullOrBlank()) {
-                        speakInternal(pending, pendingCb)
+                        speak(pending, pendingCb)
                     }
                 } else {
-                    logger.w("TTS", "TTS init failed for '$label' (status=$status) — trying next")
                     initCascade(index + 1, candidates)
                 }
             }
@@ -219,8 +261,11 @@ class VoiceOutputManager(
         })
     }
 
+    /** Explicit manual re-check triggered from Control tab only. */
     fun retryInit() {
-        if (isInitializing) return
+        neuralVoice.ensureVoicePackAsync()
+        if (isInitializingSystemTts) return
+        systemTtsExhausted = false
         mainHandler.post { initCascade(0, buildCandidateList()) }
     }
 
@@ -231,18 +276,61 @@ class VoiceOutputManager(
             return
         }
         mainHandler.post {
-            if (isReady && tts != null) {
-                speakInternal(clean, onDone)
-            } else if (isInitializing) {
-                queuedText = clean
-                queuedOnDone = onDone
-            } else {
-                // Soft crystalline ack tick when TTS engine is missing on device + trigger background re-probe
-                HudSoundEffects.playAckTick()
-                retryInit()
-                onDone?.invoke()
+            cancelSilentHold()
+            when {
+                neuralVoice.isReady -> speakWithNeuralEngine(clean, onDone)
+                isSystemTtsReady && tts != null -> speakWithSystemTts(clean, onDone)
+                isInitializingSystemTts && !systemTtsExhausted -> {
+                    queuedText = clean
+                    queuedOnDone = onDone
+                }
+                else -> {
+                    // Neural voice is still downloading on first launch and device has no system TTS:
+                    // play soft ack tick, keep download active, and hold 1.15s so user can read caption cleanly.
+                    HudSoundEffects.playAckTick()
+                    neuralVoice.ensureVoicePackAsync()
+                    if (onDone != null) {
+                        val r = Runnable {
+                            silentHoldRunnable = null
+                            onDone.invoke()
+                        }
+                        silentHoldRunnable = r
+                        mainHandler.postDelayed(r, SILENT_CAPTION_HOLD_MS)
+                    }
+                }
             }
         }
+    }
+
+    private fun speakWithNeuralEngine(clean: String, onDone: (() -> Unit)?) {
+        pendingOnDone = onDone
+        currentlySpeakingText = clean
+        isSpeaking = true
+        neuralVoice.speak(
+            cleanText = clean,
+            requestFocus = { requestDuckFocus() },
+            abandonFocus = { abandonDuckFocus() },
+            onStart = { isSpeaking = true },
+            onDone = {
+                isSpeaking = false
+                currentlySpeakingText = ""
+                val cb = pendingOnDone
+                pendingOnDone = null
+                cb?.invoke()
+            },
+            onFailed = {
+                isSpeaking = false
+                currentlySpeakingText = ""
+                val cb = pendingOnDone
+                pendingOnDone = null
+                if (isSystemTtsReady && tts != null) {
+                    speakWithSystemTts(clean, cb)
+                } else {
+                    HudSoundEffects.playAckTick()
+                    if (cb != null) mainHandler.postDelayed(cb, SILENT_CAPTION_HOLD_MS)
+                }
+            }
+        )
     }
 
     private fun requestDuckFocus() {
@@ -255,7 +343,7 @@ class VoiceOutputManager(
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
-                .setOnAudioFocusChangeListener { /* Never crash or steal */ }
+                .setOnAudioFocusChangeListener { /* Cooperative ducking only */ }
                 .build()
             audioManager.requestAudioFocus(req)
             activeFocusRequest = req
@@ -269,7 +357,7 @@ class VoiceOutputManager(
         activeFocusRequest = null
     }
 
-    private fun speakInternal(clean: String, onDone: (() -> Unit)?) {
+    private fun speakWithSystemTts(clean: String, onDone: (() -> Unit)?) {
         pendingOnDone = onDone
         currentlySpeakingText = clean
         isSpeaking = true
@@ -285,16 +373,23 @@ class VoiceOutputManager(
             abandonDuckFocus()
             pendingOnDone = null
             HudSoundEffects.playAckTick()
-            onDone?.let { mainHandler.post { it() } }
+            onDone?.let { mainHandler.postDelayed(it, SILENT_CAPTION_HOLD_MS) }
         }
     }
 
+    private fun cancelSilentHold() {
+        silentHoldRunnable?.let { mainHandler.removeCallbacks(it) }
+        silentHoldRunnable = null
+    }
+
     fun stop() {
+        cancelSilentHold()
         pendingOnDone = null
         queuedText = null
         queuedOnDone = null
         isSpeaking = false
         currentlySpeakingText = ""
+        neuralVoice.stop()
         abandonDuckFocus()
         try {
             tts?.stop()
@@ -303,5 +398,6 @@ class VoiceOutputManager(
 
     companion object {
         private const val UTTERANCE_ID = "aira_voice_reply"
+        private const val SILENT_CAPTION_HOLD_MS = 1_150L
     }
 }

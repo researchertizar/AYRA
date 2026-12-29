@@ -116,9 +116,9 @@ class SpeechEngine(context: Context) {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1150L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 900L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1900L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1350L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1250L)
             putExtra(RecognizerIntent.EXTRA_PROMPT, "AIRA is listening…")
             if (preferOffline) {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
@@ -243,6 +243,7 @@ class SpeechEngine(context: Context) {
             } else {
                 SpeechRecognizer.createSpeechRecognizer(ctx)
             }
+            val listenStartedMs = System.currentTimeMillis()
             recognizer = sr
             sr.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
@@ -285,7 +286,12 @@ class SpeechEngine(context: Context) {
                         }, 110L)
                         return
                     }
-                    if (error in setOf(1, 2, 4, 5, 8, 9, 10, 12, 13) && offlineSpeech.isReady) {
+                    // If Google SpeechRecognizer aborted prematurely (<1.7s) with ERROR_NO_MATCH (7),
+                    // switch transparently to offline Vosk so the user's command isn't lost!
+                    val prematureNoMatch = error == 7 &&
+                        onSilentTimeout == null &&
+                        (System.currentTimeMillis() - listenStartedMs) < 1_700L
+                    if ((error in setOf(1, 2, 4, 5, 8, 9, 10, 12, 13) || prematureNoMatch) && offlineSpeech.isReady) {
                         logger.i("AUDIO", "Switching transparently to offline Vosk after error=$error")
                         runOfflineFallback(onResult, onError, onPartial, onRms, onSilentTimeout)
                         return

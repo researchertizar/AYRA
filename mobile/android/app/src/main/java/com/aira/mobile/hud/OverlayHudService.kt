@@ -1,15 +1,10 @@
 package com.aira.mobile.hud
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
-import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
-import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -22,11 +17,9 @@ import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
-import androidx.core.app.NotificationCompat
 import com.aira.mobile.AiraOrchestrator
 import com.aira.mobile.AiraRuntime
 import com.aira.mobile.MainActivity
-import com.aira.mobile.R
 import com.aira.mobile.voice.SpeechEngine
 import com.aira.mobile.voice.WakeWordService
 import kotlinx.coroutines.CoroutineScope
@@ -41,11 +34,11 @@ import kotlin.math.abs
  * Pure WINDOWLESS floating holographic HUD point (zero card, zero box, zero toolbar chrome).
  * Appears directly over any app when the user says "Hey AIRA" / "Hey AYRA" / "AIRAaaa".
  *
- * Gestures:
- * - Single tap orb: Listen / Interrupt speaking
- * - Double tap orb: Open full AIRA app
- * - Drag orb: Move anywhere on screen
- * - Quick flick down or long-press: Dissolve HUD and return to invisible 24/7 standby
+ * Lifecycle architecture (Android 15/16 crash-proof):
+ * `WakeWordService` is the single persistent `FOREGROUND_SERVICE_TYPE_MICROPHONE` owner keeping
+ * `com.aira.mobile` in foreground-service state 24/7. `OverlayHudService` runs inside the same
+ * process as a plain `Service` (never started via `startForegroundService`), eliminating the
+ * 5-second `ForegroundServiceDidNotStartInTimeException` process kill when summoned from background.
  */
 class OverlayHudService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -76,18 +69,25 @@ class OverlayHudService : Service() {
         orchestrator = AiraRuntime.orchestrator(this)
         speech = SpeechEngine(applicationContext)
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        createChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        promoteToForeground()
+        if (intent?.action == ACTION_DISMISS) {
+            speech.stopSpeaking()
+            speech.cancelListening()
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (!Settings.canDrawOverlays(this)) {
             stopSelf()
             return START_NOT_STICKY
         }
         autoDismiss = intent?.getBooleanExtra(EXTRA_AUTO_DISMISS, true) ?: true
         if (rootView == null) {
-            showWindowlessHud()
+            if (!showWindowlessHud()) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
         } else {
             handler.removeCallbacks(autoDismissRunnable)
             rootView?.animate()?.alpha(1f)?.scaleX(1f)?.scaleY(1f)?.setDuration(180L)?.start()
@@ -104,47 +104,10 @@ class OverlayHudService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun promoteToForeground() {
-        val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_aira_orb)
-            .setContentTitle("AIRA")
-            .setContentText("Listening…")
-            .setOngoing(true)
-            .setSilent(true)
-            .setPriority(NotificationCompat.PRIORITY_MIN)
-            .build()
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    NOTIF_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                )
-            } else {
-                startForeground(NOTIF_ID, notification)
-            }
-        } catch (_: Throwable) {}
-    }
-
-    private fun createChannel() {
-        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        nm.createNotificationChannel(
-            NotificationChannel(
-                CHANNEL_ID,
-                "AIRA Holographic Point",
-                NotificationManager.IMPORTANCE_MIN
-            ).apply {
-                setSound(null, null)
-                enableVibration(false)
-                setShowBadge(false)
-            }
-        )
-    }
-
     private fun dp(value: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
 
-    private fun showWindowlessHud() {
+    private fun showWindowlessHud(): Boolean {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -158,7 +121,6 @@ class OverlayHudService : Service() {
             layoutParams = LinearLayout.LayoutParams(dp(168), dp(168))
         }
 
-        // Floating borderless caption with crisp drop shadow (legible on light or dark apps, ZERO box!)
         val caption = TextView(this).apply {
             text = "Listening…"
             setTextColor(Color.parseColor("#E0F2FE"))
@@ -216,7 +178,6 @@ class OverlayHudService : Service() {
                     handler.removeCallbacks(longPressRunnable)
                     val dy = event.rawY - downRawY
                     if (dragging) {
-                        // Quick flick down dismisses the HUD point naturally
                         if (dy > dp(90)) {
                             dissolveAndStop()
                         }
@@ -224,7 +185,6 @@ class OverlayHudService : Service() {
                     }
                     val now = System.currentTimeMillis()
                     if (now - lastTapMs < 310L) {
-                        // Double tap opens full AIRA console
                         lastTapMs = 0L
                         startActivity(
                             Intent(this, MainActivity::class.java)
@@ -260,18 +220,24 @@ class OverlayHudService : Service() {
             y = dp(64)
             x = 0
         }
-        windowManager?.addView(container, params)
-        windowParams = params
-        rootView = container
-        orbView = orb
-        captionText = caption
+        return try {
+            windowManager?.addView(container, params)
+            windowParams = params
+            rootView = container
+            orbView = orb
+            captionText = caption
 
-        container.animate()
-            .alpha(1f)
-            .scaleX(1f)
-            .scaleY(1f)
-            .setDuration(260L)
-            .start()
+            container.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(260L)
+                .start()
+            true
+        } catch (exc: Throwable) {
+            AiraRuntime.logger(this).e("HUD", "Overlay addView failed", exc)
+            false
+        }
     }
 
     private fun handleSingleTap() {
@@ -322,10 +288,13 @@ class OverlayHudService : Service() {
         captionText?.text = text
         orbView?.setMode(HolographicHudOrbView.MODE_THINKING)
         orbView?.setAmplitude(0.35f)
-        val allowFollowUp = orchestrator.permissions.conversationalFollowUp &&
+        val allowConversationalFollowUp = orchestrator.permissions.conversationalFollowUp &&
             !text.lowercase().matches(Regex(".*\\b(?:stop|thanks|thank you|bye|goodbye|cancel|never mind|nevermind)\\b.*"))
         activeCommandJob = scope.launch {
             val outcome = orchestrator.handlePromptDetailed(text)
+            // When launching another foreground app (WhatsApp, Camera, Settings, Maps), never hijack
+            // focus with an automatic follow-up mic session; speak confirmation and hand off cleanly!
+            val shouldFollowUp = allowConversationalFollowUp && !outcome.launchesExternalUi
             captionText?.setTextColor(Color.parseColor("#F8FAFC"))
             captionText?.text = outcome.reply
             orbView?.setMode(HolographicHudOrbView.MODE_SPEAKING)
@@ -350,12 +319,17 @@ class OverlayHudService : Service() {
                     orbView?.setMode(HolographicHudOrbView.MODE_STANDBY)
                     orbView?.setAmplitude(0f)
                     if (liveMode && rootView != null) {
-                        startVoiceCapture(isFollowUp = true)
-                    } else if (allowFollowUp && !didFollowUpThisTurn && rootView != null) {
+                        handler.postDelayed({
+                            if (rootView != null && liveMode) startVoiceCapture(isFollowUp = true)
+                        }, FOLLOW_UP_SETTLE_MS)
+                    } else if (shouldFollowUp && !didFollowUpThisTurn && rootView != null) {
                         didFollowUpThisTurn = true
-                        startVoiceCapture(isFollowUp = true)
+                        handler.postDelayed({
+                            if (rootView != null && !speech.isSpeaking) startVoiceCapture(isFollowUp = true)
+                        }, FOLLOW_UP_SETTLE_MS)
                     } else {
-                        scheduleAutoDismiss(2_800L)
+                        val holdMs = if (outcome.launchesExternalUi) 1_200L else 2_600L
+                        scheduleAutoDismiss(holdMs)
                     }
                 }
             )
@@ -408,7 +382,7 @@ class OverlayHudService : Service() {
     companion object {
         const val EXTRA_COMMAND = "aira_initial_command"
         const val EXTRA_AUTO_DISMISS = "aira_auto_dismiss"
-        private const val CHANNEL_ID = "aira_hud_silent"
-        private const val NOTIF_ID = 1002
+        const val ACTION_DISMISS = "com.aira.mobile.action.DISMISS_OVERLAY"
+        private const val FOLLOW_UP_SETTLE_MS = 280L
     }
 }

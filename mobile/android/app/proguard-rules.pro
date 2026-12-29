@@ -4,11 +4,16 @@
 -keep class com.sun.jna.** { *; }
 -keep class * implements com.sun.jna.** { *; }
 -keep class org.vosk.** { *; }
+-keep class com.k2fsa.sherpa.onnx.** { *; }
 -keep class androidx.security.crypto.** { *; }
 -keep class com.google.crypto.tink.** { *; }
 -keep class com.aira.mobile.** { *; }
 
-# Ignore optional/compile-time-only references inside Tink, MediaPipe, JNA & AutoValue
+# Ignore optional/compile-time-only references inside Tink, MediaPipe, JNA, Commons-Compress & AutoValue
+-dontwarn org.apache.commons.compress.**
+-dontwarn org.tukaani.xz.**
+-dontwarn com.github.luben.zstd.**
+-dontwarn org.brotli.**
 -dontwarn com.google.api.client.http.**
 -dontwarn com.google.mediapipe.framework.image.**
 -dontwarn com.google.protobuf.**

@@ -110,6 +110,10 @@ class PermissionStore(private val context: Context) {
         get() = prefs.getString(KEY_USER_NAME, "Ahayas")?.trim().takeUnless { it.isNullOrEmpty() } ?: "Ahayas"
         set(value) = prefs.edit().putString(KEY_USER_NAME, value.trim().ifEmpty { "Ahayas" }).apply()
 
+    var neuralVoiceId: String
+        get() = prefs.getString(KEY_NEURAL_VOICE_ID, "aira_jenny")?.trim().takeUnless { it.isNullOrEmpty() } ?: "aira_jenny"
+        set(value) = prefs.edit().putString(KEY_NEURAL_VOICE_ID, value.trim().ifEmpty { "aira_jenny" }).apply()
+
     companion object {
         const val BOOT_PREFS_NAME = "aira_boot_prefs"
         const val KEY_WAKE_ENABLED = "wake_word_enabled"
@@ -122,6 +126,7 @@ class PermissionStore(private val context: Context) {
         private const val KEY_LLM_BACKEND = "preferred_llm_backend"
         private const val KEY_FOLLOW_UP = "conversational_follow_up"
         private const val KEY_USER_NAME = "creator_user_name"
+        private const val KEY_NEURAL_VOICE_ID = "neural_voice_id"
 
         fun isWakeEnabledFromBootStorage(context: Context): Boolean = try {
             val dp = context.createDeviceProtectedStorageContext()

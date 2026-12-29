@@ -174,7 +174,11 @@ class AiraOrchestrator(
                 parsed.spokenReply.isNotBlank() -> "${exec.reply} ${parsed.spokenReply}".trim()
                 else -> exec.reply
             }
-            return ActionOutcome(reply, exec.badge ?: defaultBadge)
+            return ActionOutcome(
+                reply = reply,
+                badge = exec.badge ?: defaultBadge,
+                launchesExternalUi = exec.launchesExternalUi
+            )
         }
         val cleanReply = parsed.spokenReply.ifBlank { "Done." }
         return ActionOutcome(cleanReply, defaultBadge)

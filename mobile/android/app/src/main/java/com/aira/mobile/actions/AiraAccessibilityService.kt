@@ -120,7 +120,20 @@ class AiraAccessibilityService : AccessibilityService() {
         while (queue.isNotEmpty() && visited < maxNodes) {
             val node = queue.removeFirst()
             visited++
-            if (!node.isVisibleToUser) continue
+            val excluded = AccessibilitySecurityPolicy.shouldExcludeNode(
+                isVisible = node.isVisibleToUser,
+                isPassword = node.isPassword,
+                className = node.className?.toString(),
+                viewIdResourceName = node.viewIdResourceName
+            )
+            if (excluded) {
+                if (node.isVisibleToUser && !node.isPassword) {
+                    for (i in 0 until node.childCount) {
+                        node.getChild(i)?.let { queue.add(it) }
+                    }
+                }
+                continue
+            }
 
             val textVal = node.text?.toString()?.trim().orEmpty()
             val descVal = node.contentDescription?.toString()?.trim().orEmpty()
@@ -173,6 +186,20 @@ class AiraAccessibilityService : AccessibilityService() {
         while (queue.isNotEmpty() && visited < maxNodes) {
             val node = queue.removeFirst()
             visited++
+            if (AccessibilitySecurityPolicy.shouldExcludeNode(
+                    isVisible = node.isVisibleToUser,
+                    isPassword = node.isPassword,
+                    className = node.className?.toString(),
+                    viewIdResourceName = node.viewIdResourceName
+                )
+            ) {
+                if (node.isVisibleToUser && !node.isPassword) {
+                    for (i in 0 until node.childCount) {
+                        node.getChild(i)?.let { queue.add(it) }
+                    }
+                }
+                continue
+            }
             val label = sequenceOf(node.text?.toString(), node.contentDescription?.toString())
                 .filterNotNull()
                 .map { it.trim() }
@@ -220,28 +247,45 @@ class AiraAccessibilityService : AccessibilityService() {
     fun typeIntoFocused(text: String): Boolean {
         val root = rootInActiveWindow ?: return false
         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focused != null && AccessibilitySecurityPolicy.shouldExcludeNode(
+                isVisible = focused.isVisibleToUser,
+                isPassword = focused.isPassword,
+                className = focused.className?.toString(),
+                viewIdResourceName = focused.viewIdResourceName
+            )
+        ) {
+            return false
+        }
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
         if (focused != null && focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
             return true
         }
-        // Fallback: auto-locate the first visible editable field on screen.
+        // Fallback: auto-locate the first visible non-password editable field on screen.
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         var visited = 0
         while (queue.isNotEmpty() && visited < 300) {
             val node = queue.removeFirst()
             visited++
-            if (node.isVisibleToUser && node.isEditable) {
+            val excluded = AccessibilitySecurityPolicy.shouldExcludeNode(
+                isVisible = node.isVisibleToUser,
+                isPassword = node.isPassword,
+                className = node.className?.toString(),
+                viewIdResourceName = node.viewIdResourceName
+            )
+            if (!excluded && node.isEditable) {
                 node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                 node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                 if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
                     return true
                 }
             }
-            for (i in 0 until node.childCount) {
-                node.getChild(i)?.let { queue.add(it) }
+            if (node.isVisibleToUser && !node.isPassword) {
+                for (i in 0 until node.childCount) {
+                    node.getChild(i)?.let { queue.add(it) }
+                }
             }
         }
         return false

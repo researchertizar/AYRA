@@ -100,6 +100,7 @@ class WakeWordService : Service() {
         isRunning = true
         logger.i("WAKE", "WakeWordService started (24/7 mode, voskReady=${AiraRuntime.offlineSpeech(this).isReady})")
         AiraRuntime.offlineSpeech(this).ensureVoicePackAsync()
+        AiraRuntime.neuralVoice(this).ensureVoicePackAsync()
         startCaptureLoop()
     }
 
@@ -107,8 +108,17 @@ class WakeWordService : Service() {
         val logger = AiraRuntime.logger(this)
         when (intent?.action) {
             ACTION_STOP -> {
-                logger.i("WAKE", "Stop requested")
+                logger.i("WAKE", "Stop requested — disabling wake & releasing HUD/voice")
                 stopRequested = true
+                try {
+                    AiraRuntime.orchestrator(this).permissions.wakeWordEnabled = false
+                } catch (_: Exception) {}
+                try {
+                    AiraRuntime.voiceOut(this).stop()
+                } catch (_: Exception) {}
+                try {
+                    stopService(Intent(this, OverlayHudService::class.java))
+                } catch (_: Exception) {}
                 releaseWakeLock()
                 stopSelf()
                 return START_NOT_STICKY
@@ -146,6 +156,7 @@ class WakeWordService : Service() {
         isRunning = true
         paused = false
         AiraRuntime.offlineSpeech(this).ensureVoicePackAsync()
+        AiraRuntime.neuralVoice(this).ensureVoicePackAsync()
         if (workerThread?.isAlive != true) {
             startCaptureLoop()
         }
@@ -255,6 +266,7 @@ class WakeWordService : Service() {
             val offlineSpeech = AiraRuntime.offlineSpeech(this)
             val segmenter = UtteranceVadSegmenter()
             val agc = AudioSignalProcessor()
+            val vadGate = WakeVadGate()
             val chunkSize = WakePhraseEngine.SAMPLE_RATE / 10 // 100 ms (1600 shorts)
             val minBuf = AudioRecord.getMinBufferSize(
                 WakePhraseEngine.SAMPLE_RATE,
@@ -347,6 +359,7 @@ class WakeWordService : Service() {
 
                         activeRecorder.startRecording()
                         arbitrator.notifyWakeAudioAcquired()
+                        vadGate.reset()
 
                         val chunk = ShortArray(chunkSize)
                         var pendingWeakAtMs = 0L
@@ -383,7 +396,7 @@ class WakeWordService : Service() {
 
                             val speakerMediaPlaying = DeviceAudioGuard.isDeviceLoudspeakerPlayingMedia(this)
 
-                            // Raw RMS check before AGC so loudspeaker videos/music don't get amplified into false wakes
+                            // Raw RMS check before AGC so loudspeaker videos/music & digital silence don't get amplified into false wakes
                             var rawSumSq = 0.0
                             for (i in 0 until read) {
                                 val v = chunk[i].toDouble()
@@ -391,15 +404,30 @@ class WakeWordService : Service() {
                             }
                             val rawRms = sqrt(rawSumSq / read).toFloat()
 
-                            // Boost quiet/low-volume speech ONLY when loudspeaker media is not actively playing
-                            val postAgcRms = if (speakerMediaPlaying) {
-                                rawRms
-                            } else {
-                                agc.process(chunk, read, sensitivity)
-                            }
-
                             val activeVosk = voskRecognizer
                             if (activeVosk != null) {
+                                val speechFloor = vadGate.speechFloorRawRms(sensitivity)
+                                val postAgcRms = if (!speakerMediaPlaying && (rawRms >= speechFloor * 0.75f || vadGate.isInSpeech)) {
+                                    agc.process(chunk, read, sensitivity)
+                                } else {
+                                    rawRms
+                                }
+
+                                when (vadGate.onFrame(rawRms, postAgcRms, sensitivity)) {
+                                    VadFrameDecision.SKIP_SILENCE -> {
+                                        if (speakerMediaPlaying) {
+                                            speakerBleedFloorRms = speakerBleedFloorRms * 0.90f + rawRms * 0.10f
+                                        }
+                                        continue
+                                    }
+                                    VadFrameDecision.RESET_AFTER_SILENCE -> {
+                                        pendingWeakAtMs = 0L
+                                        try { activeVosk.reset() } catch (_: Exception) {}
+                                        continue
+                                    }
+                                    VadFrameDecision.FEED_SPEECH -> Unit
+                                }
+
                                 val isFinal = activeVosk.acceptWaveForm(chunk, read)
                                 val json = if (isFinal) activeVosk.result else activeVosk.partialResult
                                 val match = WakePhraseMatcher.extractWakeMatch(
@@ -408,18 +436,13 @@ class WakeWordService : Service() {
                                     mediaPlayingOnSpeaker = speakerMediaPlaying
                                 )
                                 if (match != null) {
-                                    // Loudspeaker video/audio bleed gate: require clear near-field voice above media floor
-                                    if (speakerMediaPlaying && rawRms < maxOf(speakerBleedFloorRms * 2.15f, 1250f)) {
-                                        speakerBleedFloorRms = speakerBleedFloorRms * 0.90f + rawRms * 0.10f
+                                    if (!vadGate.acceptsMatch(match, sensitivity)) {
                                         continue
                                     }
-                                    // Guard faint single-syllable homophones ("ira"/"eyra") against ambient room noise
-                                    val weakSingle = WakePhraseMatcher.isWeakSingleToken(match.matchedPhrase) &&
-                                        match.trailingCommand.isEmpty() &&
-                                        match.isPartial
-                                    if (weakSingle && postAgcRms < 420f) {
-                                        if (pendingWeakAtMs == 0L) pendingWeakAtMs = now
-                                        if (now - pendingWeakAtMs < 240L) continue
+                                    // Loudspeaker video/audio bleed gate: require clear near-field voice above media floor
+                                    if (speakerMediaPlaying && vadGate.peakRawRms < maxOf(speakerBleedFloorRms * 2.15f, 1250f)) {
+                                        speakerBleedFloorRms = speakerBleedFloorRms * 0.90f + rawRms * 0.10f
+                                        continue
                                     }
                                     pendingWeakAtMs = 0L
 
@@ -427,7 +450,8 @@ class WakeWordService : Service() {
                                     HudSoundEffects.playWakeChime()
                                     pulseHaptic()
 
-                                    // Zero-gap tail-capture window: stay open briefly for one-breath commands
+                                    // Zero-gap tail-capture window: stay open briefly for one-breath commands,
+                                    // or release within 220ms if user paused after "Hey AIRA" so SpeechEngine gets mic immediately!
                                     var bestPhrase = match.matchedPhrase
                                     var bestInline = match.trailingCommand
                                     if (!isFinal) {
@@ -462,16 +486,19 @@ class WakeWordService : Service() {
                                             }
                                             if (tFinal) break
                                             val silenceMs = System.currentTimeMillis() - lastVoiceMs
-                                            val silenceCutoff = if (bestInline.isNotEmpty()) 380L else 300L
+                                            val silenceCutoff = if (bestInline.isNotEmpty()) 380L else 220L
                                             if (silenceMs >= silenceCutoff) break
                                         }
                                     }
 
+                                    val matchedPeakRaw = vadGate.peakRawRms.toInt()
+                                    val matchedPeakAgc = vadGate.peakAgcRms.toInt()
+                                    vadGate.reset()
                                     lastWakeTriggerMs = System.currentTimeMillis()
                                     try { activeVosk.reset() } catch (_: Exception) {}
                                     logger.i(
                                         "WAKE",
-                                        "Matched '$bestPhrase' (rms=${postAgcRms.toInt()}, media=$speakerMediaPlaying, inline='$bestInline')"
+                                        "Matched '$bestPhrase' (peakRaw=$matchedPeakRaw, peakAgc=$matchedPeakAgc, media=$speakerMediaPlaying, inline='$bestInline')"
                                     )
                                     paused = true
                                     try { hwAec?.release(); hwAec = null } catch (_: Exception) {}
@@ -492,6 +519,9 @@ class WakeWordService : Service() {
                             } else {
                                 // Bootstrap fallback while 39 MB offline voice pack downloads
                                 if (speakerMediaPlaying) continue
+                                if (!speakerMediaPlaying && rawRms >= 130f) {
+                                    agc.process(chunk, read, sensitivity)
+                                }
                                 val slice = if (read == chunk.size) chunk else chunk.copyOf(read)
                                 val utterance = segmenter.feed(slice, now) ?: continue
                                 val currentTemplates = templates
@@ -563,7 +593,9 @@ class WakeWordService : Service() {
                 }
             }
             try {
-                ContextCompat.startForegroundService(this, ov)
+                // Plain startService inside our already-foreground WakeWordService process!
+                // Never call startForegroundService here (avoids Android 16 5s FGS timeout kill).
+                startService(ov)
                 return
             } catch (exc: Throwable) {
                 logger.w("HUD", "OverlayHudService launch blocked, falling back to AssistHudActivity", exc)

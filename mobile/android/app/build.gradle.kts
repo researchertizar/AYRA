@@ -12,8 +12,8 @@ android {
         applicationId = "com.aira.mobile"
         minSdk = 29
         targetSdk = 35
-        versionCode = 6
-        versionName = "4.2.0"
+        versionCode = 7
+        versionName = "4.3.0"
 
         ndk {
             // Optimized for Realme 13 5G (MediaTek Dimensity 6300 ARM64)
@@ -53,6 +53,7 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
+            pickFirsts += listOf("**/libc++_shared.so", "**/libonnxruntime.so")
         }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -80,6 +81,10 @@ dependencies {
 
     // Offline phonetic keyword spotting ("Hey AIRA" / "Hey AYRA" / "AIRAaaa") & offline STT
     implementation("com.alphacephei:vosk-android:0.3.75")
+
+    // Offline Neural TTS (Sherpa-ONNX Piper VITS ARM64 + BZip2/Tar archive unpacker)
+    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar"))))
+    implementation("org.apache.commons:commons-compress:1.27.1")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlin:kotlin-test:2.0.21")

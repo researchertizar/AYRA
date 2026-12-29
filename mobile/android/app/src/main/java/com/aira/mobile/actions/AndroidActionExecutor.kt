@@ -26,7 +26,8 @@ import java.util.Locale
 
 data class ActionOutcome(
     val reply: String,
-    val badge: String? = null
+    val badge: String? = null,
+    val launchesExternalUi: Boolean = false
 )
 
 data class InstalledAppInfo(
@@ -144,7 +145,11 @@ class AndroidActionExecutor(
             val results = intent.steps.take(3).map { executeDetailed(it) }
             val mergedReply = results.joinToString(" ") { it.reply }
             val badge = results.mapNotNull { it.badge }.take(2).joinToString(" + ").ifBlank { "MULTI" }
-            ActionOutcome(mergedReply, badge)
+            ActionOutcome(
+                reply = mergedReply,
+                badge = badge,
+                launchesExternalUi = results.any { it.launchesExternalUi }
+            )
         }
     }
 
@@ -265,7 +270,11 @@ class AndroidActionExecutor(
             ?: return ActionOutcome("Found $appLabel, but couldn't launch it.")
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(launch)
-        return ActionOutcome("Opening $appLabel.", "APP · ${appLabel.take(14).uppercase()}")
+        return ActionOutcome(
+            reply = "Opening $appLabel.",
+            badge = "APP · ${appLabel.take(14).uppercase()}",
+            launchesExternalUi = true
+        )
     }
 
     private fun closeApp(query: String): ActionOutcome {
@@ -347,11 +356,15 @@ class AndroidActionExecutor(
 
         return try {
             context.startActivity(intent)
-            ActionOutcome("Opened ${panel.replace('_', ' ')} settings.", "SETTINGS · ${panel.uppercase()}")
+            ActionOutcome(
+                reply = "Opened ${panel.replace('_', ' ')} settings.",
+                badge = "SETTINGS · ${panel.uppercase()}",
+                launchesExternalUi = true
+            )
         } catch (_: Exception) {
             try {
                 context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                ActionOutcome("Opened Android Settings.", "SETTINGS")
+                ActionOutcome("Opened Android Settings.", "SETTINGS", launchesExternalUi = true)
             } catch (_: Exception) {
                 ActionOutcome("Couldn't open Settings on this device.")
             }
@@ -369,7 +382,11 @@ class AndroidActionExecutor(
         }
         return try {
             context.startActivity(intent)
-            ActionOutcome(if (selfie) "Opening selfie camera." else "Opening camera.", "CAMERA")
+            ActionOutcome(
+                reply = if (selfie) "Opening selfie camera." else "Opening camera.",
+                badge = "CAMERA",
+                launchesExternalUi = true
+            )
         } catch (_: Exception) {
             ActionOutcome("Couldn't open the camera app.")
         }
@@ -444,7 +461,10 @@ class AndroidActionExecutor(
     }
 
     private fun openUrl(url: String): ActionOutcome {
-        val parsed = Uri.parse(url)
+        if (!AccessibilitySecurityPolicy.isSafeWebUrl(url)) {
+            return ActionOutcome("Blocked non-web URL.")
+        }
+        val parsed = Uri.parse(url.trim())
         if (parsed.scheme != "https" && parsed.scheme != "http") {
             return ActionOutcome("Blocked non-web URL.")
         }
@@ -456,7 +476,7 @@ class AndroidActionExecutor(
             url.contains("google.com/search") -> "SEARCH"
             else -> "WEB"
         }
-        return ActionOutcome("Opening $badge.", badge)
+        return ActionOutcome("Opening $badge.", badge, launchesExternalUi = true)
     }
 
     private fun resolveTargetPhone(rawTarget: String): Pair<String, String>? {
@@ -481,7 +501,11 @@ class AndroidActionExecutor(
         val (label, number) = resolved
         val i = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$number")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(i)
-        return ActionOutcome("Ready to call $label — tap dial to confirm.", "DIALING · ${label.take(12).uppercase()}")
+        return ActionOutcome(
+            reply = "Ready to call $label — tap dial to confirm.",
+            badge = "DIALING · ${label.take(12).uppercase()}",
+            launchesExternalUi = true
+        )
     }
 
     private fun openWhatsApp(rawTarget: String, message: String): ActionOutcome {
@@ -500,7 +524,7 @@ class AndroidActionExecutor(
         val i = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return try {
             context.startActivity(i)
-            ActionOutcome("WhatsApp draft ready for $label — tap send.", "WHATSAPP")
+            ActionOutcome("WhatsApp draft ready for $label — tap send.", "WHATSAPP", launchesExternalUi = true)
         } catch (_: Exception) {
             ActionOutcome("WhatsApp doesn't appear to be installed.")
         }
@@ -521,6 +545,6 @@ class AndroidActionExecutor(
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(i)
-        return ActionOutcome("SMS drafted for $label — tap send.", "SMS")
+        return ActionOutcome("SMS drafted for $label — tap send.", "SMS", launchesExternalUi = true)
     }
 }
