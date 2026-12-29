@@ -77,15 +77,20 @@ object LocalIntentRouter {
     private val APP_ALIASES = mapOf(
         "insta" to "Instagram",
         "ig" to "Instagram",
+        "instagram" to "Instagram",
         "yt" to "YouTube",
+        "youtube" to "YouTube",
         "wa" to "WhatsApp",
         "whats app" to "WhatsApp",
+        "whatsapp" to "WhatsApp",
+        "telegram" to "Telegram",
         "gmaps" to "Maps",
         "google maps" to "Maps",
         "calc" to "Calculator",
         "files" to "Files",
         "fb" to "Facebook",
         "tg" to "Telegram",
+        "spotify" to "Spotify",
         "spotify music" to "Spotify"
     )
 
