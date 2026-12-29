@@ -58,6 +58,10 @@ object LocalIntentRouter {
     private val OPEN_APP_RE = Regex("^(?:open|launch|start)\\s+(.+)$", RegexOption.IGNORE_CASE)
     private val COPY_RE = Regex("^copy\\s+(.+?)\\s+to\\s+clipboard$", RegexOption.IGNORE_CASE)
     private val REMEMBER_RE = Regex("^(?:remember(?:\\s+that)?|save\\s+note|note\\s+that)\\s+(.+)$", RegexOption.IGNORE_CASE)
+    private val SETTINGS_RE = Regex(
+        "^(?:open\\s+|show\\s+|go\\s+to\\s+|turn\\s+on\\s+|turn\\s+off\\s+)?(wi-?fi|internet|bluetooth|display|brightness|sound|audio|ringtone|do not disturb|dnd|focus mode|hotspot|tethering|location|gps|battery\\s+settings|power\\s+settings)(?:\\s+settings|\\s+panel)?$",
+        RegexOption.IGNORE_CASE
+    )
     private val SCREEN_RE = Regex("^(?:what(?:'s| is)\\s+on\\s+(?:my|the)\\s+screen|see\\s+(?:my\\s+)?screen|look\\s+at\\s+(?:my\\s+)?screen|describe\\s+(?:my\\s+)?screen|read\\s+(?:my\\s+)?screen|summarize\\s+(?:my\\s+|this\\s+)?screen)\\b", RegexOption.IGNORE_CASE)
     private val COMPOUND_SPLIT_RE = Regex("\\s+(?:and\\s+then|then|and)\\s+", RegexOption.IGNORE_CASE)
 
@@ -83,8 +87,11 @@ object LocalIntentRouter {
         text = text.replace(POLITE_RE, "").trim()
 
         // Try compound deterministic command (e.g., "turn on flashlight and open camera")
-        // Avoid splitting inside messaging/note/type payloads.
-        val lowFull = text.lowercase()
+        // Avoid splitting inside messaging/note/type payloads or "check battery and ram".
+        val lowFull = text.lowercase().trimEnd('.', '!', '?').trim()
+        if (lowFull in setOf("check battery and ram", "battery and ram")) {
+            return LocalIntent.DeviceVitals
+        }
         val isPayloadCmd = lowFull.startsWith("whatsapp ") ||
             lowFull.startsWith("send whatsapp") ||
             lowFull.startsWith("text ") ||
@@ -118,7 +125,7 @@ object LocalIntentRouter {
         if (STOP_RE.matches(low)) return LocalIntent.StopSpeaking
         if (low in setOf("what time is it", "what's the time", "time", "tell me the time", "current time")) return LocalIntent.TimeNow
         if (low in setOf("what is today's date", "what's today's date", "date", "what day is it", "today's date")) return LocalIntent.DateNow
-        if (low in setOf("battery", "battery level", "check battery", "whats my battery", "what's my battery", "vitals", "system vitals", "ram", "device status", "phone status")) {
+        if (low in setOf("battery", "battery level", "check battery", "check battery and ram", "battery and ram", "whats my battery", "what's my battery", "vitals", "system vitals", "ram", "device status", "phone status")) {
             return LocalIntent.DeviceVitals
         }
 
@@ -151,16 +158,24 @@ object LocalIntentRouter {
             "what's in my clipboard", "whats in my clipboard", "read clipboard", "show clipboard" -> return LocalIntent.ReadClipboard
             "what do you remember", "show my notes", "list memories", "my memories", "show notes" -> return LocalIntent.ListMemories
             "forget everything", "forget everything you remember", "clear memories", "clear notes" -> return LocalIntent.ClearMemories
-            // Settings panels
-            "wifi", "wi-fi", "wifi settings", "open wifi", "turn on wifi", "turn off wifi", "internet", "internet panel", "open internet" -> return LocalIntent.OpenSettings("wifi")
-            "bluetooth", "bluetooth settings", "open bluetooth", "turn on bluetooth", "turn off bluetooth" -> return LocalIntent.OpenSettings("bluetooth")
-            "display settings", "brightness", "brightness settings", "screen brightness", "open display" -> return LocalIntent.OpenSettings("display")
-            "sound settings", "audio settings", "ringtone settings", "open sound" -> return LocalIntent.OpenSettings("sound")
-            "do not disturb", "dnd", "dnd settings", "focus mode" -> return LocalIntent.OpenSettings("dnd")
-            "hotspot", "hotspot settings", "tethering", "open hotspot" -> return LocalIntent.OpenSettings("hotspot")
-            "location settings", "gps settings", "open location" -> return LocalIntent.OpenSettings("location")
-            "battery settings", "power settings" -> return LocalIntent.OpenSettings("battery")
+            // Settings panels (exact fallback)
             "settings", "open settings" -> return LocalIntent.OpenSettings("main")
+        }
+
+        SETTINGS_RE.matchEntire(low)?.let { m ->
+            val key = m.groupValues[1].lowercase()
+            val panel = when {
+                key.contains("wi") || key.contains("internet") -> "wifi"
+                key.contains("bluetooth") -> "bluetooth"
+                key.contains("display") || key.contains("brightness") -> "display"
+                key.contains("sound") || key.contains("audio") || key.contains("ringtone") -> "sound"
+                key.contains("dnd") || key.contains("disturb") || key.contains("focus") -> "dnd"
+                key.contains("hotspot") || key.contains("tether") -> "hotspot"
+                key.contains("location") || key.contains("gps") -> "location"
+                key.contains("battery") || key.contains("power") -> "battery"
+                else -> "main"
+            }
+            return LocalIntent.OpenSettings(panel)
         }
 
         if (SCREEN_RE.containsMatchIn(low)) {
@@ -205,14 +220,16 @@ object LocalIntentRouter {
         // Only match WhatsApp when the word "whatsapp" or "wp" is actually present
         if (low.contains("whatsapp") || low.startsWith("wp ")) {
             WHATSAPP_RE.matchEntire(text)?.let { m ->
-                val target = m.groupValues[1].trim()
+                val rawTarget = m.groupValues[1].trim()
+                val target = if (rawTarget.none { it.isLetter() }) rawTarget.filter { it.isDigit() || it == '+' } else rawTarget
                 val msg = m.groupValues[2].trim()
                 if (target.isNotEmpty() && msg.isNotEmpty()) return LocalIntent.SendWhatsApp(target, msg)
             }
         }
 
         SMS_RE.matchEntire(text)?.let { m ->
-            val target = m.groupValues[1].trim()
+            val rawTarget = m.groupValues[1].trim()
+            val target = if (rawTarget.none { it.isLetter() }) rawTarget.filter { it.isDigit() || it == '+' } else rawTarget
             val msg = m.groupValues[2].trim()
             if (target.isNotEmpty() && msg.isNotEmpty()) return LocalIntent.SendSms(target, msg)
         }

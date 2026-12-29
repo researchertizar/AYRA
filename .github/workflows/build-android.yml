@@ -35,10 +35,15 @@ jobs:
         with:
           gradle-version: "8.11.1"
 
-      - name: Run unit tests and build compressed release APK
+      - name: Run JVM unit tests
         working-directory: mobile/android
         run: |
-          gradle testDebugUnitTest assembleRelease --no-daemon
+          gradle testDebugUnitTest --no-daemon
+
+      - name: Build compressed release APK
+        working-directory: mobile/android
+        run: |
+          gradle assembleRelease --no-daemon
           ls -lh app/build/outputs/apk/release/app-release.apk
 
       - name: Upload APK artifact

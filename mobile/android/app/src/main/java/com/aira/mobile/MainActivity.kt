@@ -314,7 +314,7 @@ private fun AssistantScreen(
         torchOn = orchestrator.executor.isTorchOn
     }
 
-    lateinit var startListeningFn: () -> Unit
+    var pendingAutoRelisten by remember { mutableStateOf(false) }
 
     fun submitPrompt(text: String, speakOut: Boolean) {
         val clean = text.trim()
@@ -332,7 +332,7 @@ private fun AssistantScreen(
                     audioLevel = 0f
                     subtitle = "Ready · $brainLabel"
                     if (liveTalk) {
-                        startListeningFn()
+                        pendingAutoRelisten = true
                     }
                 }
             } else {
@@ -343,7 +343,7 @@ private fun AssistantScreen(
         }
     }
 
-    startListeningFn = {
+    fun startListening() {
         voiceState = VoiceUiState.LISTENING
         subtitle = "Speak now…"
         speech.listenOnce(
@@ -358,8 +358,15 @@ private fun AssistantScreen(
         )
     }
 
+    LaunchedEffect(pendingAutoRelisten) {
+        if (pendingAutoRelisten) {
+            pendingAutoRelisten = false
+            startListening()
+        }
+    }
+
     val micPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) startListeningFn() else subtitle = "Microphone access is required for voice."
+        if (granted) startListening() else subtitle = "Microphone access is required for voice."
     }
 
     fun triggerOrbTap() {
@@ -381,7 +388,7 @@ private fun AssistantScreen(
                     context,
                     Manifest.permission.RECORD_AUDIO
                 ) == PackageManager.PERMISSION_GRANTED
-                if (hasMic) startListeningFn() else micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                if (hasMic) startListening() else micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
             }
         }
     }
@@ -398,7 +405,7 @@ private fun AssistantScreen(
                 context,
                 Manifest.permission.RECORD_AUDIO
             ) == PackageManager.PERMISSION_GRANTED
-            if (hasMic) startListeningFn()
+            if (hasMic) startListening()
         }
     }
 

@@ -30,9 +30,8 @@ object AiraIcons {
             stroke = SolidColor(Color.White),
             strokeLineWidth = strokeWidth,
             strokeLineCap = StrokeCap.Round,
-            strokeLineJoin = StrokeJoin.Round,
-            pathBuilder = build
-        )
+            strokeLineJoin = StrokeJoin.Round
+        ) { build() }
     }.build()
 
     private fun fillIcon(
@@ -47,9 +46,8 @@ object AiraIcons {
     ).apply {
         path(
             fill = SolidColor(Color.White),
-            pathFillType = PathFillType.NonZero,
-            pathBuilder = build
-        )
+            pathFillType = PathFillType.NonZero
+        ) { build() }
     }.build()
 
     val Mic: ImageVector by lazy {
