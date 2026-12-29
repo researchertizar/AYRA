@@ -950,7 +950,7 @@ class AndroidActionExecutor(
             "dnd" -> Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
             "hotspot" -> Intent(Settings.ACTION_WIRELESS_SETTINGS)
             "location" -> Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
-            "battery" -> Intent(Settings.ACTION_POWER_USAGE_SUMMARY)
+            "battery" -> Intent("android.intent.action.POWER_USAGE_SUMMARY")
             "exact_alarm" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).setData(Uri.parse("package:${context.packageName}"))
             } else Intent(Settings.ACTION_SETTINGS)
