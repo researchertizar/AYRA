@@ -281,25 +281,27 @@ class WakeWordService : Service() {
                     var recorder: AudioRecord? = null
                     try {
                         acquireOrRenewWakeLock()
-                        recorder = AudioRecord(
+                        val activeRecorder = AudioRecord(
                             MediaRecorder.AudioSource.VOICE_RECOGNITION,
                             WakePhraseEngine.SAMPLE_RATE,
                             AudioFormat.CHANNEL_IN_MONO,
                             AudioFormat.ENCODING_PCM_16BIT,
                             minBuf
                         )
-                        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-                            recorder.release()
+                        recorder = activeRecorder
+                        if (activeRecorder.state != AudioRecord.STATE_INITIALIZED) {
+                            activeRecorder.release()
+                            recorder = null
                             Thread.sleep(450L)
                             continue
                         }
-                        recorder.startRecording()
+                        activeRecorder.startRecording()
                         arbitrator.notifyWakeAudioAcquired()
 
                         val chunk = ShortArray(chunkSize)
                         while (!stopRequested && !paused && !arbitrator.wakePausedForForeground) {
                             acquireOrRenewWakeLock()
-                            val read = recorder.read(chunk, 0, chunk.size)
+                            val read = activeRecorder.read(chunk, 0, chunk.size)
                             if (read <= 0) {
                                 Thread.sleep(30L)
                                 continue
@@ -327,11 +329,9 @@ class WakeWordService : Service() {
                                         "Matched '${match.matchedPhrase}' (partial=${match.isPartial}, inline='${match.trailingCommand}')"
                                     )
                                     paused = true
-                                    // Exit immediately so finally{} closes AudioRecord BEFORE HUD starts STT!
                                     val inlineCmd = match.trailingCommand
-                                    // Release inside finally, then trigger HUD after releasing
-                                    try { recorder.stop() } catch (_: Exception) {}
-                                    try { recorder.release() } catch (_: Exception) {}
+                                    try { activeRecorder.stop() } catch (_: Exception) {}
+                                    try { activeRecorder.release() } catch (_: Exception) {}
                                     recorder = null
                                     arbitrator.notifyWakeAudioReleased()
                                     onWakeDetected(inlineCmd)
@@ -353,8 +353,8 @@ class WakeWordService : Service() {
                                     lastWakeTriggerMs = now
                                     logger.i("WAKE", "Matched fallback cadence/DTW trigger")
                                     paused = true
-                                    try { recorder.stop() } catch (_: Exception) {}
-                                    try { recorder.release() } catch (_: Exception) {}
+                                    try { activeRecorder.stop() } catch (_: Exception) {}
+                                    try { activeRecorder.release() } catch (_: Exception) {}
                                     recorder = null
                                     arbitrator.notifyWakeAudioReleased()
                                     onWakeDetected("")
