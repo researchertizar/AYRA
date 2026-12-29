@@ -12,6 +12,9 @@ import com.aira.mobile.brain.LocalIntent
 import com.aira.mobile.brain.LocalIntentRouter
 import com.aira.mobile.brain.LocalLlmEngine
 import com.aira.mobile.memory.AiraDatabase
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.File
 import kotlin.coroutines.resume
@@ -27,6 +30,13 @@ class AiraOrchestrator(private val context: Context) {
     val database = AiraDatabase(context)
     val llm = LocalLlmEngine(context)
     val executor = AndroidActionExecutor(context, permissions, database)
+    private val _messageVersion = MutableStateFlow(0L)
+    val messageVersion: StateFlow<Long> = _messageVersion.asStateFlow()
+
+    fun clearChatHistory() {
+        database.clearMessages()
+        _messageVersion.value = _messageVersion.value + 1L
+    }
 
     suspend fun handlePrompt(rawPrompt: String): String = handlePromptDetailed(rawPrompt).reply
 
@@ -48,6 +58,7 @@ class AiraOrchestrator(private val context: Context) {
             )
         }
         database.addMessage("assistant", outcome.reply, outcome.badge)
+        _messageVersion.value = _messageVersion.value + 1L
         return outcome
     }
 

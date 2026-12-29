@@ -44,9 +44,25 @@ class LocalLlmEngine(private val context: Context) {
 
     fun modelsDir(): File = File(context.filesDir, "models").apply { mkdirs() }
 
-    fun installedModels(): List<File> =
-        modelsDir().listFiles { f -> f.isFile && (f.extension == "task" || f.extension == "bin") }
-            ?.sortedBy { it.name } ?: emptyList()
+    fun installedModels(): List<File> {
+        val dir = modelsDir()
+        val files = dir.listFiles() ?: return emptyList()
+        val valid = mutableListOf<File>()
+        for (f in files) {
+            if (!f.isFile) continue
+            val ext = f.extension.lowercase()
+            if (ext == "tmp" || ext == "part") continue
+            if (ext == "task" || ext == "bin") {
+                if (f.length() < 64L * 1024L) {
+                    // Clean up leftover 0-byte / severely truncated files from earlier interrupted imports.
+                    try { f.delete() } catch (_: Exception) {}
+                } else if (f.length() >= 1_048_576L) {
+                    valid.add(f)
+                }
+            }
+        }
+        return valid.sortedBy { it.name }
+    }
 
     private fun isThermallyThrottled(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false

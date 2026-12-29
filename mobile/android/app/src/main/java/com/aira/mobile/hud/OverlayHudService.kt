@@ -28,8 +28,10 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import com.aira.mobile.AiraOrchestrator
+import com.aira.mobile.AiraRuntime
 import com.aira.mobile.R
 import com.aira.mobile.voice.SpeechEngine
+import com.aira.mobile.voice.WakeWordService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -59,10 +61,11 @@ class OverlayHudService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        orchestrator = AiraOrchestrator(applicationContext)
+        orchestrator = AiraRuntime.orchestrator(this)
         speech = SpeechEngine(applicationContext)
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         createChannel()
+        WakeWordService.sendAction(this, WakeWordService.ACTION_PAUSE_WAKE)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -369,7 +372,9 @@ class OverlayHudService : Service() {
         liveMode = false
         scope.cancel()
         speech.destroy()
-        orchestrator.destroy()
+        if (orchestrator.permissions.wakeWordEnabled) {
+            WakeWordService.sendAction(this, WakeWordService.ACTION_RESUME_WAKE)
+        }
         rootView?.let {
             try {
                 windowManager?.removeView(it)

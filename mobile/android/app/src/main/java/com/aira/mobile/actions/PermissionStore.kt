@@ -82,6 +82,10 @@ class PermissionStore(context: Context) {
         get() = prefs.getString(KEY_SELECTED_MODEL, "") ?: ""
         set(value) = prefs.edit().putString(KEY_SELECTED_MODEL, value.trim()).apply()
 
+    var wakeSensitivity: String
+        get() = prefs.getString(KEY_WAKE_SENSITIVITY, "balanced") ?: "balanced"
+        set(value) = prefs.edit().putString(KEY_WAKE_SENSITIVITY, value).apply()
+
     companion object {
         private const val KEY_PERMS = "granted_permissions"
         private const val KEY_PROVIDER = "cloud_provider"
@@ -89,5 +93,6 @@ class PermissionStore(context: Context) {
         private const val KEY_API_KEY = "cloud_api_key"
         private const val KEY_WAKE_ENABLED = "wake_word_enabled"
         private const val KEY_SELECTED_MODEL = "selected_model_file"
+        private const val KEY_WAKE_SENSITIVITY = "wake_sensitivity"
     }
 }

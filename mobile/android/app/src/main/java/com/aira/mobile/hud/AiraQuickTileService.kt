@@ -3,15 +3,12 @@ package com.aira.mobile.hud
 import android.app.PendingIntent
 import android.content.Intent
 import android.os.Build
-import android.provider.Settings
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
-import androidx.core.content.ContextCompat
-import com.aira.mobile.MainActivity
 
 /**
- * Android Quick Settings Tile ("AIRA") so the user can summon AIRA in one tap
- * straight from the Realme Android 16 pull-down shade over any app.
+ * Android Quick Settings Tile ("AIRA") that summons the translucent Siri/JARVIS
+ * AssistHudActivity right over whatever app is open.
  */
 class AiraQuickTileService : TileService() {
 
@@ -21,7 +18,7 @@ class AiraQuickTileService : TileService() {
             state = Tile.STATE_ACTIVE
             label = "AIRA"
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                subtitle = "Tap to speak"
+                subtitle = "Tap to summon"
             }
             updateTile()
         }
@@ -29,13 +26,9 @@ class AiraQuickTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        if (Settings.canDrawOverlays(this)) {
-            ContextCompat.startForegroundService(this, Intent(this, OverlayHudService::class.java))
-            return
-        }
-        val launch = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-            putExtra(MainActivity.EXTRA_AUTO_LISTEN, true)
+        val launch = Intent(this, AssistHudActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(AssistHudActivity.EXTRA_WAKE_TRIGGERED, true)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val pi = PendingIntent.getActivity(

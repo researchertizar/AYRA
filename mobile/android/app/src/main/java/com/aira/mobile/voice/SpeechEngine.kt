@@ -1,7 +1,10 @@
 package com.aira.mobile.voice
 
+import android.Manifest
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -10,17 +13,26 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import androidx.core.content.ContextCompat
 import java.util.Locale
 
 /**
- * Reactive Speech-to-Text (with live partial transcripts + normalized RMS levels)
- * and Text-to-Speech (with main-thread completion callback for hands-free Live Talk).
+ * Bulletproof Speech-to-Text + Text-to-Speech engine tuned for Android 14–16 & Realme UI / ColorOS:
+ * - Excludes AIRA's own stub AiraRecognitionService when resolving system RecognitionService
+ * - Defaults to online-capable mode (`preferOffline = false`) to avoid ColorOS Error 9
+ * - Retries with system default recognizer if explicit component binding fails
+ * - Automatically falls back to Android's foreground RecognizerIntent Activity sheet when
+ *   ColorOS blocks background RecognitionService IPC with ERROR_INSUFFICIENT_PERMISSIONS (9)
  */
-class SpeechEngine(private val context: Context) {
+class SpeechEngine(context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var hostContext: Context = context
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var recognizer: SpeechRecognizer? = null
+
+    /** Hooked by MainActivity / AssistHudActivity for seamless foreground voice fallback on Error 9. */
+    var systemRecognizerLauncher: ((Intent) -> Unit)? = null
 
     @Volatile
     var isSpeaking: Boolean = false
@@ -66,6 +78,10 @@ class SpeechEngine(private val context: Context) {
         }
     }
 
+    fun attachContext(ctx: Context) {
+        hostContext = ctx
+    }
+
     fun speak(rawText: String, onDone: (() -> Unit)? = null) {
         val clean = sanitizeForSpeech(rawText)
         if (!ttsReady || clean.isEmpty()) {
@@ -89,30 +105,86 @@ class SpeechEngine(private val context: Context) {
     }
 
     fun cancelListening() {
-        try {
-            recognizer?.cancel()
-            recognizer?.destroy()
-        } catch (_: Exception) {
-            // Ignore cleanup failure
+        mainHandler.post {
+            try {
+                recognizer?.cancel()
+                recognizer?.destroy()
+            } catch (_: Exception) {
+                // Ignore cleanup failure
+            }
+            recognizer = null
         }
-        recognizer = null
     }
+
+    fun buildRecognizerIntent(preferOffline: Boolean = false): Intent =
+        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "AIRA is listening…")
+            if (preferOffline) {
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            }
+        }
 
     fun listenOnce(
         onResult: (String) -> Unit,
         onError: (String) -> Unit,
         onPartial: (String) -> Unit = {},
         onRms: (Float) -> Unit = {},
-        preferOffline: Boolean = true
+        preferOffline: Boolean = false
+    ) {
+        mainHandler.post {
+            startListeningInternal(
+                onResult = onResult,
+                onError = onError,
+                onPartial = onPartial,
+                onRms = onRms,
+                preferOffline = preferOffline,
+                useExplicitComponent = true,
+                allowActivityFallback = true
+            )
+        }
+    }
+
+    private fun startListeningInternal(
+        onResult: (String) -> Unit,
+        onError: (String) -> Unit,
+        onPartial: (String) -> Unit,
+        onRms: (Float) -> Unit,
+        preferOffline: Boolean,
+        useExplicitComponent: Boolean,
+        allowActivityFallback: Boolean
     ) {
         stopSpeaking()
-        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-            onError("Speech recognition service not found. Check Google/Speech Services in Settings.")
+        val ctx = hostContext
+        val hasMic = ContextCompat.checkSelfPermission(
+            ctx,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasMic) {
+            onError("Grant Microphone permission to AIRA first.")
             return
         }
+
+        val explicitComp = if (useExplicitComponent) resolveExternalRecognizer(ctx) else null
+        if (!SpeechRecognizer.isRecognitionAvailable(ctx) && explicitComp == null) {
+            val launcher = systemRecognizerLauncher
+            if (allowActivityFallback && launcher != null) {
+                launcher(buildRecognizerIntent(preferOffline = false))
+            } else {
+                onError("No speech recognition engine found. Install 'Speech Recognition & Synthesis from Google'.")
+            }
+            return
+        }
+
         try {
             recognizer?.destroy()
-            val sr = SpeechRecognizer.createSpeechRecognizer(context)
+            val sr = if (explicitComp != null) {
+                SpeechRecognizer.createSpeechRecognizer(ctx, explicitComp)
+            } else {
+                SpeechRecognizer.createSpeechRecognizer(ctx)
+            }
             recognizer = sr
             sr.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) = Unit
@@ -129,10 +201,31 @@ class SpeechEngine(private val context: Context) {
 
                 override fun onError(error: Int) {
                     onRms(0f)
-                    // Retry once online when offline speech pack isn't installed or unavailable.
-                    if (preferOffline && error in setOf(2, 12, 13)) {
-                        listenOnce(onResult, onError, onPartial, onRms, preferOffline = false)
+                    // Step 1: retry with default system recognizer if explicit binding hit a transient/IPC error.
+                    if (useExplicitComponent && error in setOf(5, 9, 10, 12, 13)) {
+                        startListeningInternal(
+                            onResult = onResult,
+                            onError = onError,
+                            onPartial = onPartial,
+                            onRms = onRms,
+                            preferOffline = false,
+                            useExplicitComponent = false,
+                            allowActivityFallback = allowActivityFallback
+                        )
                         return
+                    }
+                    // Step 2: ColorOS/Realme blocks background IPC with Error 9 even when AIRA has RECORD_AUDIO.
+                    // Seamlessly fall back to the foreground RecognizerIntent Activity sheet when available.
+                    if (error == 9 && allowActivityFallback) {
+                        val launcher = systemRecognizerLauncher
+                        if (launcher != null) {
+                            try {
+                                launcher(buildRecognizerIntent(preferOffline = false))
+                                return
+                            } catch (_: Exception) {
+                                // Fall through to actionable error message
+                            }
+                        }
                     }
                     onError(describeError(error))
                 }
@@ -152,15 +245,38 @@ class SpeechEngine(private val context: Context) {
 
                 override fun onEvent(eventType: Int, params: Bundle?) = Unit
             })
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
-                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOffline)
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            }
-            sr.startListening(intent)
+            sr.startListening(buildRecognizerIntent(preferOffline = preferOffline))
         } catch (exc: Exception) {
+            if (allowActivityFallback) {
+                val launcher = systemRecognizerLauncher
+                if (launcher != null) {
+                    try {
+                        launcher(buildRecognizerIntent(preferOffline = false))
+                        return
+                    } catch (_: Exception) {
+                        // Fall through
+                    }
+                }
+            }
             onError("Voice error: ${exc.message ?: exc.javaClass.simpleName}")
+        }
+    }
+
+    private fun resolveExternalRecognizer(ctx: Context): ComponentName? {
+        return try {
+            val services = ctx.packageManager.queryIntentServices(
+                Intent("android.speech.RecognitionService"),
+                0
+            )
+            val external = services
+                .map { it.serviceInfo }
+                .filter { it.packageName != ctx.packageName }
+            val preferred = external.firstOrNull { it.packageName == "com.google.android.tts" }
+                ?: external.firstOrNull { it.packageName == "com.google.android.googlequicksearchbox" }
+                ?: external.firstOrNull()
+            preferred?.let { ComponentName(it.packageName, it.name) }
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -171,6 +287,7 @@ class SpeechEngine(private val context: Context) {
         tts?.stop()
         tts?.shutdown()
         tts = null
+        systemRecognizerLauncher = null
     }
 
     companion object {
@@ -189,9 +306,9 @@ class SpeechEngine(private val context: Context) {
             6 -> "No speech heard — speak closer to the mic."
             7 -> "Didn't catch any words — try again."
             8 -> "Mic is busy right now — wait a moment and retry."
-            9 -> "Microphone permission denied."
+            9 -> "Google Speech Services blocked mic IPC — enable Microphone for 'Speech Recognition & Synthesis from Google' in Control tab."
             10 -> "Too many speech requests — wait a moment."
-            12 -> "Offline English pack not installed — install it in Google Voice settings."
+            12 -> "Offline English pack not installed — using online mode."
             13 -> "Speech language pack unavailable."
             else -> "Speech error ($code) — try again."
         }
