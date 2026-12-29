@@ -1,7 +1,9 @@
 package com.aira.mobile
 
 import android.Manifest
+import android.app.Activity
 import android.app.ActivityManager
+import android.app.NotificationManager
 import android.content.ComponentCallbacks2
 import android.content.ComponentName
 import android.content.Context
@@ -96,22 +98,29 @@ import com.aira.mobile.actions.AiraAccessibilityService
 import com.aira.mobile.actions.AiraPermission
 import com.aira.mobile.actions.ContactResolver
 import com.aira.mobile.actions.InstalledAppInfo
+import com.aira.mobile.brain.IntelligenceGateway
 import com.aira.mobile.brain.ModelCatalog
 import com.aira.mobile.brain.ModelDownloader
 import com.aira.mobile.brain.ModelTransferManager
 import com.aira.mobile.brain.TransferState
+import com.aira.mobile.core.ExecutionStatus
 import com.aira.mobile.hud.AssistHudActivity
 import com.aira.mobile.memory.ChatEntry
+import com.aira.mobile.security.OwnerDeviceAuthenticator
 import com.aira.mobile.ui.AiraColors
 import com.aira.mobile.ui.AiraIcons
 import com.aira.mobile.ui.AiraTheme
+import com.aira.mobile.ui.AutomationsAndMemoryScreen
 import com.aira.mobile.ui.HistoryAndLogsScreen
+import com.aira.mobile.ui.PendingApprovalBanner
+import com.aira.mobile.ui.ProactiveSuggestionsStrip
 import com.aira.mobile.ui.VoiceReactorCore
 import com.aira.mobile.ui.VoiceUiState
 import com.aira.mobile.ui.airaPressScale
 import com.aira.mobile.voice.NeuralVoiceManager
 import com.aira.mobile.voice.NeuralVoiceState
 import com.aira.mobile.voice.OfflineVoiceState
+import com.aira.mobile.voice.SpeakerModelState
 import com.aira.mobile.voice.SpeechEngine
 import com.aira.mobile.voice.WakePhraseEngine
 import com.aira.mobile.voice.WakeTemplateStore
@@ -242,7 +251,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
 }
 
 private enum class AiraTab(val label: String, val icon: ImageVector) {
-    AIRA("AIRA", AiraIcons.Waveform),
+    AIRA("AYRA", AiraIcons.Waveform),
+    AUTO("Auto", AiraIcons.ClockTimer),
     BRAIN("Brain", AiraIcons.CpuBrain),
     LOGS("Logs", AiraIcons.HistoryLog),
     CONTROL("Control", AiraIcons.ShieldSystem)
@@ -286,6 +296,9 @@ private fun AiraApp(
                     onRegisterVoiceResult = onRegisterVoiceResult,
                     onOpenBrain = { activeTab = AiraTab.BRAIN },
                     onOpenHud = onOpenHud
+                )
+                AiraTab.AUTO -> AutomationsAndMemoryScreen(
+                    orchestrator = orchestrator
                 )
                 AiraTab.BRAIN -> BrainStudioScreen(
                     orchestrator = orchestrator,
@@ -336,22 +349,21 @@ private fun FloatingPillNavBar(
                 val selected = tab == activeTab
                 val bg = if (selected) AiraColors.ArcCyan.copy(alpha = 0.14f) else Color.Transparent
                 val tint = if (selected) AiraColors.ArcCyanBright else AiraColors.InkMuted
-                Row(
+                Column(
                     modifier = Modifier
                         .weight(1f)
-                        .clip(RoundedCornerShape(20.dp))
+                        .clip(RoundedCornerShape(18.dp))
                         .background(bg)
                         .airaPressScale(pressedScale = 0.94f) { onSelect(tab) }
-                        .padding(vertical = 9.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
+                        .padding(vertical = 7.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    Icon(tab.icon, contentDescription = tab.label, tint = tint, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Icon(tab.icon, contentDescription = tab.label, tint = tint, modifier = Modifier.size(17.dp))
                     Text(
                         text = tab.label,
                         color = tint,
-                        fontSize = 12.sp,
+                        fontSize = 10.5.sp,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                         maxLines = 1
                     )
@@ -375,6 +387,9 @@ private fun ChatHomeScreen(
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val msgVersion by orchestrator.messageVersion.collectAsState()
+    val pendingApproval by orchestrator.pendingApprovalFlow.collectAsState()
+    var suggestionTick by remember { mutableIntStateOf(0) }
+    val suggestions = remember(msgVersion, suggestionTick) { orchestrator.activeProactiveSuggestions() }
     val messages = remember {
         mutableStateListOf<ChatEntry>().apply { addAll(orchestrator.database.recentMessages(60)) }
     }
@@ -423,8 +438,9 @@ private fun ChatHomeScreen(
         voiceState = VoiceUiState.THINKING
         statusText = "Thinking…"
         activePromptJob = scope.launch {
-            val outcome = orchestrator.handlePromptDetailed(clean)
+            val outcome = orchestrator.handlePromptDetailed(clean, isVoiceInitiated = speakOut)
             syncHistory()
+            val needsConfirmListen = outcome.status == ExecutionStatus.NEEDS_CONFIRMATION
             if (speakOut) {
                 voiceState = VoiceUiState.SPEAKING
                 statusText = outcome.badge ?: "Speaking"
@@ -444,8 +460,8 @@ private fun ChatHomeScreen(
                     onDone = {
                         voiceState = VoiceUiState.STANDBY
                         audioLevel = 0f
-                        statusText = "Ready"
-                        if (liveTalk) pendingAutoRelisten = true
+                        statusText = if (needsConfirmListen) "Awaiting Confirm" else "Ready"
+                        if (liveTalk || needsConfirmListen) pendingAutoRelisten = true
                     }
                 )
             } else {
@@ -552,11 +568,11 @@ private fun ChatHomeScreen(
                 .height(50.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("AIRA", color = AiraColors.InkPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+            Text("AYRA", color = AiraColors.InkPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold)
             Spacer(modifier = Modifier.width(8.dp))
             HeaderPill(
                 label = brainLabel,
-                active = brainLabel != "Instant Engine",
+                active = brainLabel != "Local Engine",
                 activeColor = AiraColors.ArcCyan,
                 onClick = onOpenBrain
             )
@@ -589,6 +605,31 @@ private fun ChatHomeScreen(
                     Icon(AiraIcons.Trash, contentDescription = "Clear", tint = AiraColors.InkSecondary, modifier = Modifier.size(15.dp))
                 }
             }
+        }
+
+        // Active 30s R2/R3 Owner Confirmation Sheet + Non-intrusive Proactive Suggestions
+        pendingApproval?.let { pending ->
+            PendingApprovalBanner(
+                pending = pending,
+                onApprove = {
+                    orchestrator.approvePendingFromUi()
+                    syncHistory()
+                },
+                onCancel = {
+                    orchestrator.cancelPendingFromUi()
+                    statusText = "Cancelled"
+                }
+            )
+        }
+        if (!isImeVisible) {
+            ProactiveSuggestionsStrip(
+                suggestions = suggestions,
+                onRunPrompt = { p -> submitPrompt(p, speakOut = false) },
+                onDismiss = { k ->
+                    orchestrator.database.dismissSuggestion(k)
+                    suggestionTick++
+                }
+            )
         }
 
         // Inline sleek voice status strip when chatting or keyboard is open
@@ -1173,12 +1214,15 @@ private fun BrainStudioScreen(
             }
         }
 
-        // Collapsible Optional Cloud Brain
+        // Collapsible Optional Free-Only Cloud Brain (Groq / OpenRouter :free / Gemini)
         item {
-            SectionCard(title = "Optional Cloud Brain") {
+            var freeOnly by remember { mutableStateOf(orchestrator.permissions.cloudFreeOnly) }
+            val usedToday = remember(provider, cloudSaved) { orchestrator.database.getProviderRequestsToday(provider) }
+            val dailyCap = orchestrator.permissions.dailyCloudQuota
+            SectionCard(title = "Optional Free Cloud Brain ($usedToday / $dailyCap today)") {
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        "Off by default. Enable only if you want OpenRouter or Gemini fallback.",
+                        "Local-first by default. Add a free Groq, OpenRouter (:free), or Gemini key for heavy reasoning.",
                         color = AiraColors.InkSecondary,
                         fontSize = 12.sp,
                         modifier = Modifier.weight(1f)
@@ -1190,14 +1234,33 @@ private fun BrainStudioScreen(
                 AnimatedVisibility(visible = showCloud) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            HeaderPill("Groq (Fast)", active = provider == "groq", activeColor = AiraColors.EmeraldOk) {
+                                provider = "groq"
+                                modelId = IntelligenceGateway.DEFAULT_FREE_MODELS.getValue("groq")
+                            }
                             HeaderPill("OpenRouter", active = provider == "openrouter", activeColor = AiraColors.ArcCyan) {
                                 provider = "openrouter"
-                                if (modelId.startsWith("gemini")) modelId = "openai/gpt-4o-mini"
+                                modelId = IntelligenceGateway.DEFAULT_FREE_MODELS.getValue("openrouter")
                             }
                             HeaderPill("Gemini", active = provider == "gemini", activeColor = AiraColors.ArcCyan) {
                                 provider = "gemini"
-                                if (modelId.contains("/")) modelId = "gemini-2.5-flash"
+                                modelId = IntelligenceGateway.DEFAULT_FREE_MODELS.getValue("gemini")
                             }
+                        }
+                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Strict Free-Only Route Guard", color = AiraColors.InkPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                                Text("Blocks paid OpenRouter routes & strips sensitive local memory.", color = AiraColors.InkSecondary, fontSize = 11.sp)
+                            }
+                            Switch(
+                                checked = freeOnly,
+                                colors = airaSwitchColors(),
+                                onCheckedChange = { on ->
+                                    freeOnly = on
+                                    orchestrator.permissions.cloudFreeOnly = on
+                                    modelId = IntelligenceGateway.resolveSafeModelId(provider, modelId, on)
+                                }
+                            )
                         }
                         OutlinedTextField(
                             value = modelId,
@@ -1210,7 +1273,7 @@ private fun BrainStudioScreen(
                         OutlinedTextField(
                             value = apiKey,
                             onValueChange = { apiKey = it },
-                            label = { Text("API Key (encrypted)") },
+                            label = { Text("API Key (Keystore AES-GCM encrypted)") },
                             visualTransformation = PasswordVisualTransformation(),
                             singleLine = true,
                             colors = airaFieldColors(),
@@ -1219,10 +1282,15 @@ private fun BrainStudioScreen(
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Button(
                                 onClick = {
+                                    val safeModel = IntelligenceGateway.resolveSafeModelId(provider, modelId, freeOnly)
+                                    modelId = safeModel
                                     orchestrator.permissions.cloudProvider = provider
-                                    orchestrator.permissions.cloudModel = modelId.trim()
+                                    orchestrator.permissions.cloudModel = safeModel
                                     orchestrator.permissions.cloudApiKey = apiKey.trim()
-                                    cloudSaved = "Saved encrypted."
+                                    if (apiKey.isNotBlank()) {
+                                        orchestrator.permissions.setGranted(AiraPermission.CLOUD_FALLBACK, true)
+                                    }
+                                    cloudSaved = "Saved ($safeModel)."
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = AiraColors.ArcCyan, contentColor = AiraColors.ObsidianVoid)
                             ) { Text("Save", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
@@ -1287,6 +1355,9 @@ private fun ControlCenterScreen(
     val offlineState by offlineSpeech.state.collectAsState()
     val neuralVoice = remember { AiraRuntime.neuralVoice(context) }
     val neuralState by neuralVoice.state.collectAsState()
+    val speakerVerifier = remember { AiraRuntime.speakerVerifier(context) }
+    val speakerModelState by speakerVerifier.modelState.collectAsState()
+    var ownerVoiceOnly by remember { mutableStateOf(orchestrator.permissions.requireOwnerVoice) }
     var selectedVoicePreset by remember { mutableStateOf(orchestrator.permissions.neuralVoiceId) }
     val voiceOut = remember { AiraRuntime.voiceOut(context) }
     val ttsStatus by voiceOut.statusLabel.collectAsState()
@@ -1294,8 +1365,13 @@ private fun ControlCenterScreen(
     var creatorName by remember { mutableStateOf(orchestrator.permissions.userName) }
     var sensitivity by remember { mutableStateOf(orchestrator.permissions.wakeSensitivity) }
     var enrolledCount by remember(refreshTick) {
-        mutableIntStateOf(WakeTemplateStore.loadTemplates(WakeTemplateStore.fileIn(context.filesDir)).size)
+        mutableIntStateOf(speakerVerifier.enrolledSampleCount)
     }
+    val hasExactAlarms = remember(refreshTick) { orchestrator.automation.canScheduleExact() }
+    val hasDndPolicy = remember(refreshTick) {
+        (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).isNotificationPolicyAccessGranted
+    }
+    val canWriteSettings = remember(refreshTick) { Settings.System.canWrite(context) }
     var trainingStep by remember { mutableIntStateOf(0) }
     var trainLevel by remember { mutableFloatStateOf(0f) }
     var trainStatus by remember { mutableStateOf("") }
@@ -1440,58 +1516,147 @@ private fun ControlCenterScreen(
                     }
                 }
 
-                // Interactive 3-sample voice trainer
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Button(
-                        enabled = trainingStep == 0,
-                        onClick = {
-                            if (!hasMic) {
-                                micPerm.launch(Manifest.permission.RECORD_AUDIO)
-                                return@Button
+                // Owner-Only Neural Speaker Biometric Verification (Sherpa-ONNX NeMo SpeakerNet)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(AiraColors.SlateElevated)
+                        .border(
+                            1.dp,
+                            if (speakerVerifier.isEnrolled && ownerVoiceOnly) AiraColors.EmeraldOk.copy(alpha = 0.5f) else AiraColors.GlassBorder,
+                            RoundedCornerShape(12.dp)
+                        )
+                        .padding(11.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Text("Owner-Only Voice Biometrics (JARVIS Lock)", color = AiraColors.ArcCyanBright, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                    when (val sm = speakerModelState) {
+                        SpeakerModelState.Ready -> Text(
+                            if (enrolledCount > 0) "Voiceprint active ($enrolledCount encrypted neural embeddings · thresh=${"%.2f".format(speakerVerifier.currentThreshold)})."
+                            else "SpeakerNet SHA-256 verified · Tap Enroll My Voiceprint below.",
+                            color = AiraColors.EmeraldOk,
+                            fontSize = 11.sp
+                        )
+                        is SpeakerModelState.Downloading -> {
+                            Text("Downloading 22 MB SpeakerNet (${sm.detail})…", color = AiraColors.ArcCyanBright, fontSize = 11.5.sp)
+                            LinearProgressIndicator(progress = { sm.progress }, color = AiraColors.ArcCyan, modifier = Modifier.fillMaxWidth())
+                        }
+                        is SpeakerModelState.Error -> {
+                            Text(sm.message, color = AiraColors.CoralAlert, fontSize = 11.sp)
+                            HeaderPill("Retry 22 MB Pack", active = true, activeColor = AiraColors.ArcCyan) { speakerVerifier.ensureModelAsync() }
+                        }
+                        SpeakerModelState.NotInstalled -> {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("Download 22 MB NeMo SpeakerNet to lock wake & commands to your voice.", color = AiraColors.InkSecondary, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                HeaderPill("Download", active = true, activeColor = AiraColors.ArcCyan) { speakerVerifier.ensureModelAsync() }
                             }
-                            scope.launch {
-                                AiraRuntime.audioArbitrator.acquireForForegroundCommand(800L)
-                                val collected = mutableListOf<Array<FloatArray>>()
-                                try {
-                                    for (idx in 1..3) {
-                                        trainingStep = idx
-                                        trainStatus = "Say \"Hey AIRA\" now ($idx of 3)…"
-                                        val pcm = withContext(Dispatchers.IO) {
-                                            WakeWordService.recordEnrollmentSample(context, 1500) { lvl ->
-                                                trainLevel = lvl
+                        }
+                    }
+
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Only listen to Owner ($creatorName)", color = AiraColors.InkPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            Text("Stealth-ignores other voices saying \"Hey AYRA\".", color = AiraColors.InkSecondary, fontSize = 11.sp)
+                        }
+                        Switch(
+                            checked = ownerVoiceOnly,
+                            colors = airaSwitchColors(),
+                            onCheckedChange = { on ->
+                                if (on && !speakerVerifier.isModelReady) {
+                                    speakerVerifier.ensureModelAsync()
+                                }
+                                ownerVoiceOnly = on
+                                orchestrator.permissions.requireOwnerVoice = on
+                            }
+                        )
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Button(
+                            enabled = trainingStep == 0 && speakerModelState is SpeakerModelState.Ready,
+                            onClick = {
+                                if (!hasMic) {
+                                    micPerm.launch(Manifest.permission.RECORD_AUDIO)
+                                    return@Button
+                                }
+                                val act = context as? Activity
+                                val runEnrollment: () -> Unit = {
+                                    scope.launch {
+                                        AiraRuntime.audioArbitrator.acquireForForegroundCommand(800L)
+                                        val prompts = listOf(
+                                            "\"Hey AYRA, check my device status\"",
+                                            "\"Hey AYRA, turn on the flashlight\"",
+                                            "\"AYRA, what are today's prayer times\""
+                                        )
+                                        val clips = ArrayList<ShortArray>(3)
+                                        try {
+                                            for (idx in 1..3) {
+                                                trainingStep = idx
+                                                trainStatus = "Sample $idx/3 — Say ${prompts[idx - 1]}…"
+                                                val pcm = withContext(Dispatchers.IO) {
+                                                    WakeWordService.recordEnrollmentSample(context, 2200) { lvl ->
+                                                        trainLevel = lvl
+                                                    }
+                                                }
+                                                clips.add(pcm)
+                                            }
+                                            val prof = withContext(Dispatchers.Default) {
+                                                speakerVerifier.enrollOwnerSamples(clips, sensitivity)
+                                            }
+                                            enrolledCount = prof.samples.size
+                                            ownerVoiceOnly = true
+                                            orchestrator.permissions.requireOwnerVoice = true
+                                            trainStatus = "Owner voiceprint encrypted & locked! (thresh=${"%.2f".format(prof.threshold)})"
+                                        } catch (exc: Throwable) {
+                                            clips.forEach { it.fill(0) }
+                                            trainStatus = "Enrollment failed: ${exc.message}"
+                                        } finally {
+                                            trainingStep = 0
+                                            trainLevel = 0f
+                                            AiraRuntime.audioArbitrator.releaseForegroundCommand(orchestrator.permissions.wakeWordEnabled)
+                                            if (orchestrator.permissions.wakeWordEnabled) {
+                                                WakeWordService.sendAction(context, WakeWordService.ACTION_RESUME_WAKE)
                                             }
                                         }
-                                        val mfcc = withContext(Dispatchers.Default) { WakePhraseEngine.extractMfcc(pcm) }
-                                        if (mfcc.isNotEmpty()) collected.add(mfcc)
-                                    }
-                                    withContext(Dispatchers.IO) {
-                                        WakeTemplateStore.saveTemplates(WakeTemplateStore.fileIn(context.filesDir), collected)
-                                    }
-                                    enrolledCount = collected.size
-                                    trainStatus = "Voice trained! (${collected.size} samples saved locally)."
-                                    WakeWordService.sendAction(context, WakeWordService.ACTION_RELOAD_TEMPLATES)
-                                } catch (exc: Throwable) {
-                                    trainStatus = "Training failed: ${exc.message}"
-                                } finally {
-                                    trainingStep = 0
-                                    trainLevel = 0f
-                                    AiraRuntime.audioArbitrator.releaseForegroundCommand(orchestrator.permissions.wakeWordEnabled)
-                                    if (orchestrator.permissions.wakeWordEnabled) {
-                                        WakeWordService.sendAction(context, WakeWordService.ACTION_RESUME_WAKE)
                                     }
                                 }
+                                if (act != null) {
+                                    OwnerDeviceAuthenticator.authenticateOwner(
+                                        activity = act,
+                                        title = "Enroll Owner Voiceprint",
+                                        subtitle = "Confirm device owner before recording voice biometrics",
+                                        onAuthenticated = runEnrollment,
+                                        onFailed = { msg -> trainStatus = msg }
+                                    )
+                                } else {
+                                    runEnrollment()
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AiraColors.ArcCyan, contentColor = AiraColors.ObsidianVoid)
+                        ) {
+                            Text(if (trainingStep > 0) "Recording $trainingStep/3…" else "Enroll My Voiceprint (3×)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        if (enrolledCount > 0) {
+                            HeaderPill("Reset", active = false, activeColor = AiraColors.CoralAlert) {
+                                val act = context as? Activity
+                                val clearFn = {
+                                    speakerVerifier.clearOwnerProfile()
+                                    enrolledCount = 0
+                                    ownerVoiceOnly = false
+                                    orchestrator.permissions.requireOwnerVoice = false
+                                    trainStatus = "Owner voiceprint cleared."
+                                }
+                                if (act != null) {
+                                    OwnerDeviceAuthenticator.authenticateOwner(
+                                        activity = act,
+                                        title = "Reset Owner Voiceprint",
+                                        onAuthenticated = clearFn,
+                                        onFailed = { msg -> trainStatus = msg }
+                                    )
+                                } else clearFn()
                             }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = AiraColors.ArcCyan, contentColor = AiraColors.ObsidianVoid)
-                    ) {
-                        Text(if (trainingStep > 0) "Recording $trainingStep/3…" else "Train My Voice (3×)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                    if (enrolledCount > 0) {
-                        HeaderPill("Reset", active = false, activeColor = AiraColors.CoralAlert) {
-                            WakeTemplateStore.fileIn(context.filesDir).delete()
-                            enrolledCount = 0
-                            trainStatus = "Voice profile cleared."
-                            WakeWordService.sendAction(context, WakeWordService.ACTION_RELOAD_TEMPLATES)
                         }
                     }
                 }
@@ -1654,6 +1819,23 @@ private fun ControlCenterScreen(
                     openSettingsSafely(
                         context,
                         Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).setData(Uri.parse("package:${context.packageName}"))
+                    )
+                }
+                SetupRow("Exact Alarms", "Punctual reminders & daily Azaan/wake schedules", hasExactAlarms, if (hasExactAlarms) "Ready" else "Allow") {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        openSettingsSafely(
+                            context,
+                            Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).setData(Uri.parse("package:${context.packageName}"))
+                        )
+                    }
+                }
+                SetupRow("Silent & DND Policy", "Lets AYRA set Silent mode & Focus rules", hasDndPolicy, if (hasDndPolicy) "Ready" else "Allow") {
+                    openSettingsSafely(context, Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+                }
+                SetupRow("Display Brightness/Rotate", "Direct brightness, auto-rotate & screen timeout", canWriteSettings, if (canWriteSettings) "Ready" else "Allow") {
+                    openSettingsSafely(
+                        context,
+                        Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS).setData(Uri.parse("package:${context.packageName}"))
                     )
                 }
                 SetupRow("Contacts (Optional)", "Call or WhatsApp by name (e.g. Mom)", hasContacts, if (hasContacts) "Ready" else "Allow") {

@@ -74,6 +74,7 @@ import androidx.core.content.ContextCompat
 import com.aira.mobile.AiraOrchestrator
 import com.aira.mobile.AiraRuntime
 import com.aira.mobile.MainActivity
+import com.aira.mobile.core.ExecutionStatus
 import com.aira.mobile.ui.AiraColors
 import com.aira.mobile.ui.AiraIcons
 import com.aira.mobile.ui.AiraTheme
@@ -254,7 +255,7 @@ private fun WindowlessAssistHudScreen(
         val allowFollowUp = orchestrator.permissions.conversationalFollowUp &&
             !clean.lowercase().matches(Regex(".*\\b(?:stop|thanks|thank you|bye|goodbye|cancel|never mind|nevermind)\\b.*"))
         activeJob = scope.launch {
-            val outcome = orchestrator.handlePromptDetailed(clean)
+            val outcome = orchestrator.handlePromptDetailed(clean, isVoiceInitiated = speakOut)
             if (outcome.launchesExternalUi ||
                 outcome.badge?.startsWith("APP") == true ||
                 outcome.badge?.startsWith("SETTINGS") == true ||
@@ -263,7 +264,8 @@ private fun WindowlessAssistHudScreen(
             ) {
                 onRequestUnlockForApp()
             }
-            val shouldFollowUp = allowFollowUp && !outcome.launchesExternalUi
+            val needsConfirmListen = outcome.status == ExecutionStatus.NEEDS_CONFIRMATION
+            val shouldFollowUp = needsConfirmListen || (allowFollowUp && !outcome.launchesExternalUi)
             caption = outcome.reply
             subCaption = outcome.badge.orEmpty()
             if (speakOut) {
@@ -293,8 +295,8 @@ private fun WindowlessAssistHudScreen(
                         audioLevel = 0f
                         if (liveTalk) {
                             pendingAutoRelisten = true
-                        } else if (wakeTriggered && shouldFollowUp && !didFollowUp && !showComposer) {
-                            didFollowUp = true
+                        } else if ((wakeTriggered || needsConfirmListen) && shouldFollowUp && (needsConfirmListen || !didFollowUp) && !showComposer) {
+                            didFollowUp = !needsConfirmListen
                             pendingFollowUpListen = true
                         } else if ((wakeTriggered || outcome.launchesExternalUi) && !showComposer) {
                             dismissHoldMs = if (outcome.launchesExternalUi) 1_200L else 2_800L

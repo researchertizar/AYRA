@@ -12,8 +12,8 @@ android {
         applicationId = "com.aira.mobile"
         minSdk = 29
         targetSdk = 35
-        versionCode = 7
-        versionName = "4.3.0"
+        versionCode = 8
+        versionName = "5.0.0"
 
         ndk {
             // Optimized for Realme 13 5G (MediaTek Dimensity 6300 ARM64)
@@ -25,11 +25,16 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+        }
+        // Only the installable preview uses a debug key.
+        create("preview") {
+            initWith(getByName("release"))
+            matchingFallbacks += listOf("release")
+            signingConfig = signingConfigs.getByName("debug")
         }
         debug {
             isMinifyEnabled = false

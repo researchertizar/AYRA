@@ -11,9 +11,11 @@ Local-first, performance-optimized Android assistant built with **Kotlin + Jetpa
 ## Build APK in the Cloud (Zero Disk/RAM on Your Laptop)
 No Android Studio needed on your Windows PC:
 1. Push this repo to GitHub (or run manually in **Actions → Build AIRA Android APK (Realme 13 5G) → Run workflow**).
-2. GitHub Actions runs `gradle testDebugUnitTest assembleDebug --no-daemon` on `ubuntu-latest` (ARM64-only APK for compact size).
-3. Download artifact **`AIRA-Android-Realme13-debug-apk`** (`app-debug.apk`).
-4. Copy to your **Realme 13 5G** and install (allow *"Install unknown apps"* for your File Manager/Browser).
+2. CI runs JVM tests and builds both an unsigned release and a minified preview for ARM64.
+3. Download **AIRA-Android-Realme13-preview** and extract **app-preview.apk** for testing.
+4. Use a test device without an existing installation. Preview builds use a debug key that may vary across runners. Do not uninstall an existing app containing data to resolve a signature mismatch.
+
+For distribution, use Gradle 8.11.1 and JDK 17 after provisioning the Sherpa AAR as in the workflow. Run **gradle assembleRelease** from this directory. Sign the unsigned APK with the established distribution identity outside the repository. Confirm the previous certificate, increment versionCode relative to the distributed version and verify an in-place upgrade with retained test history before release.
 
 ## Realme 13 5G (Realme UI / Android 16) Setup Checklist
 Open the **Realme** tab inside AIRA and enable:

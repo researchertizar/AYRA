@@ -20,6 +20,7 @@ import android.widget.TextView
 import com.aira.mobile.AiraOrchestrator
 import com.aira.mobile.AiraRuntime
 import com.aira.mobile.MainActivity
+import com.aira.mobile.core.ExecutionStatus
 import com.aira.mobile.voice.SpeechEngine
 import com.aira.mobile.voice.WakeWordService
 import kotlinx.coroutines.CoroutineScope
@@ -291,10 +292,11 @@ class OverlayHudService : Service() {
         val allowConversationalFollowUp = orchestrator.permissions.conversationalFollowUp &&
             !text.lowercase().matches(Regex(".*\\b(?:stop|thanks|thank you|bye|goodbye|cancel|never mind|nevermind)\\b.*"))
         activeCommandJob = scope.launch {
-            val outcome = orchestrator.handlePromptDetailed(text)
+            val outcome = orchestrator.handlePromptDetailed(text, isVoiceInitiated = true)
+            val needsConfirmListen = outcome.status == ExecutionStatus.NEEDS_CONFIRMATION
             // When launching another foreground app (WhatsApp, Camera, Settings, Maps), never hijack
             // focus with an automatic follow-up mic session; speak confirmation and hand off cleanly!
-            val shouldFollowUp = allowConversationalFollowUp && !outcome.launchesExternalUi
+            val shouldFollowUp = needsConfirmListen || (allowConversationalFollowUp && !outcome.launchesExternalUi)
             captionText?.setTextColor(Color.parseColor("#F8FAFC"))
             captionText?.text = outcome.reply
             orbView?.setMode(HolographicHudOrbView.MODE_SPEAKING)
@@ -322,8 +324,8 @@ class OverlayHudService : Service() {
                         handler.postDelayed({
                             if (rootView != null && liveMode) startVoiceCapture(isFollowUp = true)
                         }, FOLLOW_UP_SETTLE_MS)
-                    } else if (shouldFollowUp && !didFollowUpThisTurn && rootView != null) {
-                        didFollowUpThisTurn = true
+                    } else if (shouldFollowUp && (needsConfirmListen || !didFollowUpThisTurn) && rootView != null) {
+                        didFollowUpThisTurn = !needsConfirmListen
                         handler.postDelayed({
                             if (rootView != null && !speech.isSpeaking) startVoiceCapture(isFollowUp = true)
                         }, FOLLOW_UP_SETTLE_MS)

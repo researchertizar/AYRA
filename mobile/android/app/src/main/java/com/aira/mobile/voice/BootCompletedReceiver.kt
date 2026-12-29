@@ -26,6 +26,13 @@ class BootCompletedReceiver : BroadcastReceiver() {
             AiraRuntime.logger(context).i("BOOT", "Received $action (wakeEnabled=$enabled)")
         } catch (_: Exception) {}
 
+        // Reconcile persistent reminders & dynamic prayer/automation schedules after unlocked boot or app update
+        if (action != Intent.ACTION_LOCKED_BOOT_COMPLETED) {
+            try {
+                AiraRuntime.orchestrator(context).automation.reconcileAll("boot:${action.substringAfterLast('.')}")
+            } catch (_: Exception) {}
+        }
+
         if (enabled) {
             WakeWordService.ensureRunningIfEnabled(context, "boot:$action")
         }

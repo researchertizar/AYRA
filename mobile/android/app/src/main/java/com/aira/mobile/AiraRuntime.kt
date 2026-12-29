@@ -8,6 +8,7 @@ import com.aira.mobile.hud.OverlayHudService
 import com.aira.mobile.voice.AudioArbitrator
 import com.aira.mobile.voice.NeuralVoiceManager
 import com.aira.mobile.voice.OfflineSpeechManager
+import com.aira.mobile.voice.OwnerSpeakerVerifier
 import com.aira.mobile.voice.VoiceOutputManager
 import com.aira.mobile.voice.WakeWordService
 import java.io.File
@@ -33,6 +34,9 @@ object AiraRuntime {
 
     @Volatile
     private var offlineSpeechInstance: OfflineSpeechManager? = null
+
+    @Volatile
+    private var speakerVerifierInstance: OwnerSpeakerVerifier? = null
 
     @Volatile
     private var orchestratorInstance: AiraOrchestrator? = null
@@ -69,6 +73,14 @@ object AiraRuntime {
             val app = context.applicationContext
             offlineSpeechInstance ?: OfflineSpeechManager(app, logger(app)).also {
                 offlineSpeechInstance = it
+            }
+        }
+
+    fun speakerVerifier(context: Context): OwnerSpeakerVerifier =
+        speakerVerifierInstance ?: synchronized(this) {
+            val app = context.applicationContext
+            speakerVerifierInstance ?: OwnerSpeakerVerifier(app, logger(app)).also {
+                speakerVerifierInstance = it
             }
         }
 

@@ -1,7 +1,9 @@
 package com.aira.mobile.brain
 
+import com.aira.mobile.core.AutomationRuleDraft
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 
 sealed interface LocalIntent {
     data object Ack : LocalIntent
@@ -10,7 +12,18 @@ sealed interface LocalIntent {
     data object DateNow : LocalIntent
     data object DeviceVitals : LocalIntent
     data class Flashlight(val on: Boolean) : LocalIntent
-    data class Volume(val action: String) : LocalIntent // up | down | mute | max
+    data class Volume(val action: String, val stream: String = "media", val percent: Int = -1) : LocalIntent
+    data class SetRinger(val mode: String, val durationMinutes: Int = 0) : LocalIntent // ring | vibrate | silent
+    data class SetDnd(val enabled: Boolean, val durationMinutes: Int = 0) : LocalIntent
+    data class SetBrightness(val percent: Int) : LocalIntent
+    data class SetAutoRotate(val enabled: Boolean) : LocalIntent
+    data class SetScreenTimeout(val seconds: Int) : LocalIntent
+    data class SetConnectivity(val target: String, val enabled: Boolean?) : LocalIntent // wifi | bluetooth | mobile_data | hotspot | airplane
+    data class CreateReminder(val title: String, val hour24: Int = -1, val minute: Int = 0, val delaySeconds: Int = 0) : LocalIntent
+    data object ListSchedules : LocalIntent
+    data class DeleteSchedule(val query: String) : LocalIntent
+    data class QueryPrayerTimes(val prayer: String = "all") : LocalIntent
+    data class ProposeAutomation(val draft: AutomationRuleDraft) : LocalIntent
     data class Media(val action: String) : LocalIntent  // play_pause | next | previous
     data class OpenApp(val query: String) : LocalIntent
     data class CloseApp(val query: String) : LocalIntent
@@ -72,6 +85,16 @@ object LocalIntentRouter {
         RegexOption.IGNORE_CASE
     )
     private val SCREEN_RE = Regex("^(?:what(?:'s| is)\\s+on\\s+(?:my|the)\\s+screen|see\\s+(?:my\\s+)?screen|look\\s+at\\s+(?:my\\s+)?screen|describe\\s+(?:my\\s+)?screen|read\\s+(?:my\\s+)?screen|summarize\\s+(?:my\\s+|this\\s+)?screen)\\b", RegexOption.IGNORE_CASE)
+    private val RINGER_RE = Regex("^(?:put\\s+(?:my\\s+)?(?:phone\\s+)?on|set\\s+(?:my\\s+)?(?:phone|ringer)\\s+(?:to|on)|switch\\s+(?:phone\\s+)?to)\\s+(vibrate|silent|ring|normal)(?:\\s+mode)?(?:\\s+for\\s+(\\d+)\\s*(minutes?|mins?|m|hours?|hrs?|h))?$", RegexOption.IGNORE_CASE)
+    private val DND_RE = Regex("^(?:(turn\\s+on|enable|activate)|(turn\\s+off|disable))\\s+(?:do\\s+not\\s+disturb|dnd)(?:\\s+for\\s+(\\d+)\\s*(minutes?|mins?|m|hours?|hrs?|h))?$", RegexOption.IGNORE_CASE)
+    private val BRIGHTNESS_RE = Regex("^(?:set\\s+)?brightness\\s+(?:to\\s+)?(\\d{1,3})\\s*%?$", RegexOption.IGNORE_CASE)
+    private val TIMEOUT_RE = Regex("^(?:set\\s+)?(?:screen\\s+)?(?:timeout|sleep)\\s+(?:to\\s+)?(\\d+)\\s*(seconds?|secs?|s|minutes?|mins?|m)$", RegexOption.IGNORE_CASE)
+    private val CONNECTIVITY_TOGGLE_RE = Regex("^(turn\\s+on|enable|switch\\s+on|turn\\s+off|disable|switch\\s+off)\\s+(wi-?fi|bluetooth|airplane\\s+mode|flight\\s+mode|mobile\\s+data|cellular\\s+data|hotspot|tethering)$", RegexOption.IGNORE_CASE)
+    private val PRAYER_QUERY_RE = Regex("^(?:what\\s+are\\s+(?:today(?:'s)?\\s+)?|show\\s+|check\\s+|when\\s+is\\s+)?(prayer\\s+times?|azaan\\s+times?|namaz\\s+times?|fajr|dhuhr|zuhr|asr|maghrib|isha)(?:\\s+time|\\s+today)?$", RegexOption.IGNORE_CASE)
+    private val PRAYER_AUTO_RE = Regex("^(?:(?:set|create|add)\\s+(?:a\\s+)?(?:daily\\s+)?(?:reminder|alarm)|remind\\s+me|wake\\s+me(?:\\s+up)?)(?:\\s+(\\d+)\\s*(?:minutes?|mins?|m)\\s+(before|after))?(?:\\s+(?:at|for|on))?\\s+(fajr|sunrise|dhuhr|zuhr|asr|maghrib|sunset|isha)(?:\\s+(?:prayer|azaan|every\\s+day|daily))*(?:\\s+(?:to|for)\\s+(.+))?$", RegexOption.IGNORE_CASE)
+    private val REMIND_IN_RE = Regex("^remind\\s+me\\s+in\\s+(\\d+)\\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)\\s+(?:to|about|that)\\s+(.+)$", RegexOption.IGNORE_CASE)
+    private val REMIND_AT_RE = Regex("^(?:remind\\s+me|set\\s+(?:a\\s+)?reminder)\\s+(?:at|for)\\s+(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?\\s+(?:to|about|for)\\s+(.+?)(?:\\s+(every\\s+day|daily))?$", RegexOption.IGNORE_CASE)
+    private val DAILY_AT_RE = Regex("^(?:every\\s+day|daily)\\s+at\\s+(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?\\s+remind\\s+me\\s+(?:to|about)\\s+(.+)$", RegexOption.IGNORE_CASE)
     private val COMPOUND_SPLIT_RE = Regex("\\s+(?:and\\s+then|then|and)\\s+", RegexOption.IGNORE_CASE)
 
     private val APP_ALIASES = mapOf(
@@ -232,8 +255,152 @@ object LocalIntentRouter {
             "what's in my clipboard", "whats in my clipboard", "read clipboard", "show clipboard" -> return LocalIntent.ReadClipboard
             "what do you remember", "show my notes", "list memories", "my memories", "show notes" -> return LocalIntent.ListMemories
             "forget everything", "forget everything you remember", "clear memories", "clear notes" -> return LocalIntent.ClearMemories
+            "list reminders", "list my reminders", "show reminders", "my reminders", "show automations", "list automations", "my schedules", "show my schedules" -> return LocalIntent.ListSchedules
+            "vibrate mode", "vibrate" -> return LocalIntent.SetRinger("vibrate")
+            "silent mode" -> return LocalIntent.SetRinger("silent")
+            "ring mode", "normal mode", "ringer on" -> return LocalIntent.SetRinger("ring")
+            "max brightness", "full brightness" -> return LocalIntent.SetBrightness(100)
+            "dim screen", "low brightness", "minimum brightness" -> return LocalIntent.SetBrightness(20)
+            "turn on auto rotate", "enable auto rotate", "auto rotate on" -> return LocalIntent.SetAutoRotate(true)
+            "turn off auto rotate", "disable auto rotate", "lock rotation", "auto rotate off" -> return LocalIntent.SetAutoRotate(false)
             // Settings panels (exact fallback)
             "settings", "open settings" -> return LocalIntent.OpenSettings("main")
+        }
+
+        // Ringer mode with optional temporary duration ("put my phone on vibrate for 1 hour")
+        RINGER_RE.matchEntire(low)?.let { m ->
+            val mode = m.groupValues[1].lowercase(Locale.US).let { if (it == "normal") "ring" else it }
+            val amt = m.groupValues[2].toIntOrNull() ?: 0
+            val unit = m.groupValues[3].lowercase(Locale.US)
+            val durMin = if (unit.startsWith("h")) amt * 60 else amt
+            return LocalIntent.SetRinger(mode, durMin.coerceIn(0, 1440))
+        }
+
+        DND_RE.matchEntire(low)?.let { m ->
+            val on = m.groupValues[1].isNotEmpty()
+            val amt = m.groupValues[3].toIntOrNull() ?: 0
+            val unit = m.groupValues[4].lowercase(Locale.US)
+            val durMin = if (unit.startsWith("h")) amt * 60 else amt
+            return LocalIntent.SetDnd(on, durMin.coerceIn(0, 1440))
+        }
+
+        BRIGHTNESS_RE.matchEntire(low)?.let { m ->
+            val pct = m.groupValues[1].toIntOrNull()?.coerceIn(0, 100) ?: return@let
+            return LocalIntent.SetBrightness(pct)
+        }
+
+        TIMEOUT_RE.matchEntire(low)?.let { m ->
+            val v = m.groupValues[1].toIntOrNull() ?: return@let
+            val u = m.groupValues[2].lowercase(Locale.US)
+            val secs = (if (u.startsWith("m")) v * 60 else v).coerceIn(15, 1800)
+            return LocalIntent.SetScreenTimeout(secs)
+        }
+
+        // Explicit connectivity toggle ("turn on wifi", "turn off bluetooth", "turn on airplane mode", "turn on hotspot")
+        CONNECTIVITY_TOGGLE_RE.matchEntire(low)?.let { m ->
+            val enable = m.groupValues[1].contains("on") || m.groupValues[1].contains("enable")
+            val rawTarget = m.groupValues[2].lowercase(Locale.US)
+            val target = when {
+                rawTarget.contains("wi") -> "wifi"
+                rawTarget.contains("bluetooth") -> "bluetooth"
+                rawTarget.contains("airplane") || rawTarget.contains("flight") -> "airplane"
+                rawTarget.contains("data") -> "mobile_data"
+                rawTarget.contains("hotspot") || rawTarget.contains("tether") -> "hotspot"
+                else -> "wifi"
+            }
+            return LocalIntent.SetConnectivity(target, enable)
+        }
+
+        // Prayer schedule queries ("what are today's prayer times", "when is maghrib")
+        PRAYER_QUERY_RE.matchEntire(low)?.let { m ->
+            val raw = m.groupValues[1].lowercase(Locale.US)
+            val p = if (raw.contains("time")) "all" else if (raw == "zuhr") "dhuhr" else raw
+            return LocalIntent.QueryPrayerTimes(p)
+        }
+
+        // Dynamic Azaan / Prayer / Solar automation rules ("remind me 15 minutes before maghrib every day")
+        PRAYER_AUTO_RE.matchEntire(text)?.let { m ->
+            val mins = m.groupValues[1].toIntOrNull() ?: 0
+            val dir = m.groupValues[2].lowercase(Locale.US)
+            val signedOffset = if (dir == "before") -mins else mins
+            val rawPrayer = m.groupValues[3].lowercase(Locale.US).let { if (it == "zuhr") "dhuhr" else it }
+            val taskLabel = m.groupValues[4].trim().ifEmpty { "${rawPrayer.replaceFirstChar { it.titlecase(Locale.US) }} prayer" }
+            val isWake = low.startsWith("wake") || low.contains("alarm")
+            val kind = if (rawPrayer in setOf("sunrise", "sunset")) "dynamic_solar" else "dynamic_prayer"
+            return LocalIntent.ProposeAutomation(
+                AutomationRuleDraft(
+                    name = taskLabel.take(60),
+                    triggerKind = kind,
+                    prayerName = if (rawPrayer == "sunset") "maghrib" else rawPrayer,
+                    offsetMinutes = signedOffset,
+                    recurrence = "daily",
+                    actionToolId = if (isWake) "alarm.create" else "reminder.notify",
+                    actionArgs = mapOf("label" to taskLabel)
+                )
+            )
+        }
+
+        // Relative persistent reminder ("remind me in 15 minutes to check tea")
+        REMIND_IN_RE.matchEntire(text)?.let { m ->
+            val amt = m.groupValues[1].toIntOrNull() ?: return@let
+            val unit = m.groupValues[2].lowercase(Locale.US)
+            val mult = when {
+                unit.startsWith("h") -> 3600
+                unit.startsWith("m") -> 60
+                else -> 1
+            }
+            val title = m.groupValues[3].trim().trimEnd('.')
+            if (title.isNotEmpty()) {
+                return LocalIntent.CreateReminder(title = title, delaySeconds = (amt * mult).coerceIn(5, 172_800))
+            }
+        }
+
+        // Clock-time persistent reminder or daily rule ("remind me at 5:30 pm to call doctor")
+        REMIND_AT_RE.matchEntire(text)?.let { m ->
+            var h = m.groupValues[1].toIntOrNull() ?: return@let
+            val min = m.groupValues[2].toIntOrNull() ?: 0
+            val ampm = m.groupValues[3].lowercase(Locale.US)
+            if (ampm == "pm" && h in 1..11) h += 12
+            if (ampm == "am" && h == 12) h = 0
+            val title = m.groupValues[4].trim().trimEnd('.')
+            val isDaily = m.groupValues[5].isNotBlank()
+            if (h in 0..23 && min in 0..59 && title.isNotEmpty()) {
+                return if (isDaily) {
+                    LocalIntent.ProposeAutomation(
+                        AutomationRuleDraft(
+                            name = title,
+                            triggerKind = "daily",
+                            hour24 = h,
+                            minute = min,
+                            recurrence = "daily",
+                            actionArgs = mapOf("label" to title)
+                        )
+                    )
+                } else {
+                    LocalIntent.CreateReminder(title = title, hour24 = h, minute = min)
+                }
+            }
+        }
+
+        DAILY_AT_RE.matchEntire(text)?.let { m ->
+            var h = m.groupValues[1].toIntOrNull() ?: return@let
+            val min = m.groupValues[2].toIntOrNull() ?: 0
+            val ampm = m.groupValues[3].lowercase(Locale.US)
+            if (ampm == "pm" && h in 1..11) h += 12
+            if (ampm == "am" && h == 12) h = 0
+            val title = m.groupValues[4].trim().trimEnd('.')
+            if (h in 0..23 && min in 0..59 && title.isNotEmpty()) {
+                return LocalIntent.ProposeAutomation(
+                    AutomationRuleDraft(
+                        name = title,
+                        triggerKind = "daily",
+                        hour24 = h,
+                        minute = min,
+                        recurrence = "daily",
+                        actionArgs = mapOf("label" to title)
+                    )
+                )
+            }
         }
 
         SETTINGS_RE.matchEntire(low)?.let { m ->

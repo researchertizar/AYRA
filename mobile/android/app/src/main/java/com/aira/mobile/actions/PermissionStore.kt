@@ -114,6 +114,44 @@ class PermissionStore(private val context: Context) {
         get() = prefs.getString(KEY_NEURAL_VOICE_ID, "aira_jenny")?.trim().takeUnless { it.isNullOrEmpty() } ?: "aira_jenny"
         set(value) = prefs.edit().putString(KEY_NEURAL_VOICE_ID, value.trim().ifEmpty { "aira_jenny" }).apply()
 
+    var requireOwnerVoice: Boolean
+        get() = prefs.getBoolean(KEY_REQUIRE_OWNER_VOICE, false)
+        set(value) = prefs.edit().putBoolean(KEY_REQUIRE_OWNER_VOICE, value).apply()
+
+    var cloudFreeOnly: Boolean
+        get() = prefs.getBoolean(KEY_CLOUD_FREE_ONLY, true)
+        set(value) = prefs.edit().putBoolean(KEY_CLOUD_FREE_ONLY, value).apply()
+
+    var dailyCloudQuota: Int
+        get() = prefs.getInt(KEY_DAILY_CLOUD_QUOTA, 40).coerceIn(5, 500)
+        set(value) = prefs.edit().putInt(KEY_DAILY_CLOUD_QUOTA, value.coerceIn(5, 500)).apply()
+
+    var prayerLatitude: Double
+        get() = prefs.getString(KEY_PRAYER_LAT, "10.8505")?.toDoubleOrNull() ?: 10.8505
+        set(value) = prefs.edit().putString(KEY_PRAYER_LAT, value.toString()).putLong(KEY_PRAYER_LOC_TS, System.currentTimeMillis()).apply()
+
+    var prayerLongitude: Double
+        get() = prefs.getString(KEY_PRAYER_LON, "76.2711")?.toDoubleOrNull() ?: 76.2711
+        set(value) = prefs.edit().putString(KEY_PRAYER_LON, value.toString()).putLong(KEY_PRAYER_LOC_TS, System.currentTimeMillis()).apply()
+
+    var prayerLocationLabel: String
+        get() = prefs.getString(KEY_PRAYER_CITY, "Kerala, IN") ?: "Kerala, IN"
+        set(value) = prefs.edit().putString(KEY_PRAYER_CITY, value.trim().ifEmpty { "Kerala, IN" }).apply()
+
+    var prayerMethod: String
+        get() = prefs.getString(KEY_PRAYER_METHOD, "KARACHI") ?: "KARACHI"
+        set(value) = prefs.edit().putString(KEY_PRAYER_METHOD, value.uppercase()).apply()
+
+    var prayerAsrJuristic: String
+        get() = prefs.getString(KEY_PRAYER_ASR, "SHAFII") ?: "SHAFII"
+        set(value) = prefs.edit().putString(KEY_PRAYER_ASR, value.uppercase()).apply()
+
+    val prayerLocationAgeDays: Int
+        get() {
+            val ts = prefs.getLong(KEY_PRAYER_LOC_TS, System.currentTimeMillis())
+            return ((System.currentTimeMillis() - ts) / (24L * 3600L * 1000L)).toInt().coerceAtLeast(0)
+        }
+
     companion object {
         const val BOOT_PREFS_NAME = "aira_boot_prefs"
         const val KEY_WAKE_ENABLED = "wake_word_enabled"
@@ -127,6 +165,15 @@ class PermissionStore(private val context: Context) {
         private const val KEY_FOLLOW_UP = "conversational_follow_up"
         private const val KEY_USER_NAME = "creator_user_name"
         private const val KEY_NEURAL_VOICE_ID = "neural_voice_id"
+        private const val KEY_REQUIRE_OWNER_VOICE = "require_owner_voice"
+        private const val KEY_CLOUD_FREE_ONLY = "cloud_free_only"
+        private const val KEY_DAILY_CLOUD_QUOTA = "daily_cloud_quota"
+        private const val KEY_PRAYER_LAT = "prayer_lat"
+        private const val KEY_PRAYER_LON = "prayer_lon"
+        private const val KEY_PRAYER_CITY = "prayer_city"
+        private const val KEY_PRAYER_METHOD = "prayer_method"
+        private const val KEY_PRAYER_ASR = "prayer_asr"
+        private const val KEY_PRAYER_LOC_TS = "prayer_loc_updated_ts"
 
         fun isWakeEnabledFromBootStorage(context: Context): Boolean = try {
             val dp = context.createDeviceProtectedStorageContext()

@@ -1,5 +1,6 @@
 package com.aira.mobile
 
+import com.aira.mobile.actions.ActionOutcome
 import com.aira.mobile.brain.AgentActionParser
 import com.aira.mobile.brain.ConversationContextTracker
 import com.aira.mobile.brain.LocalIntent
@@ -10,6 +11,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConversationContinuityAndCloseTest {
+    @Test
+    fun failedStepsDoNotReplaceTheLastSuccessfulTarget() {
+        val tracker = ConversationContextTracker()
+        val opened = LocalIntent.OpenApp("Maps")
+        val result = ActionOutcome.combine(listOf(
+            ActionOutcome("Opening Maps", contextUpdates = listOf(opened)),
+            ActionOutcome("App missing"),
+            ActionOutcome("Torch unavailable", "LOCKED")
+        ))
+        result.contextUpdates.forEach(tracker::recordExecuted)
+        assertEquals(listOf(opened), result.contextUpdates)
+        assertEquals("Maps", tracker.snapshot().lastAppName)
+    }
+
     @Test
     fun closesNamedAndCurrentAppsAndHandlesAliases() {
         assertEquals(LocalIntent.CloseApp("WhatsApp"), LocalIntentRouter.route("close whatsapp"))

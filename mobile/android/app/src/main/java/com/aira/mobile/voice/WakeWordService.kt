@@ -32,6 +32,7 @@ import com.aira.mobile.AiraRuntime
 import com.aira.mobile.MainActivity
 import com.aira.mobile.R
 import com.aira.mobile.actions.PermissionStore
+import com.aira.mobile.core.SpeakerAuthStatus
 import com.aira.mobile.hud.AssistHudActivity
 import com.aira.mobile.hud.OverlayHudService
 import org.vosk.Recognizer
@@ -267,6 +268,8 @@ class WakeWordService : Service() {
             val segmenter = UtteranceVadSegmenter()
             val agc = AudioSignalProcessor()
             val vadGate = WakeVadGate()
+            val wakeRing = WakeAudioRingBuffer()
+            val speakerVerifier = AiraRuntime.speakerVerifier(this)
             val chunkSize = WakePhraseEngine.SAMPLE_RATE / 10 // 100 ms (1600 shorts)
             val minBuf = AudioRecord.getMinBufferSize(
                 WakePhraseEngine.SAMPLE_RATE,
@@ -360,6 +363,7 @@ class WakeWordService : Service() {
                         activeRecorder.startRecording()
                         arbitrator.notifyWakeAudioAcquired()
                         vadGate.reset()
+                        wakeRing.clearAndZero()
 
                         val chunk = ShortArray(chunkSize)
                         var pendingWeakAtMs = 0L
@@ -412,6 +416,7 @@ class WakeWordService : Service() {
                                 } else {
                                     rawRms
                                 }
+                                wakeRing.append(chunk, read)
 
                                 when (vadGate.onFrame(rawRms, postAgcRms, sensitivity)) {
                                     VadFrameDecision.SKIP_SILENCE -> {
@@ -446,10 +451,6 @@ class WakeWordService : Service() {
                                     }
                                     pendingWeakAtMs = 0L
 
-                                    // Play instant crystalline chime & haptic (<30ms lively feedback!)
-                                    HudSoundEffects.playWakeChime()
-                                    pulseHaptic()
-
                                     // Zero-gap tail-capture window: stay open briefly for one-breath commands,
                                     // or release within 220ms if user paused after "Hey AIRA" so SpeechEngine gets mic immediately!
                                     var bestPhrase = match.matchedPhrase
@@ -469,6 +470,7 @@ class WakeWordService : Service() {
                                             } else {
                                                 agc.process(chunk, tRead, sensitivity)
                                             }
+                                            wakeRing.append(chunk, tRead)
                                             if (tRms > 460f) lastVoiceMs = System.currentTimeMillis()
 
                                             val tFinal = activeVosk.acceptWaveForm(chunk, tRead)
@@ -490,6 +492,30 @@ class WakeWordService : Service() {
                                             if (silenceMs >= silenceCutoff) break
                                         }
                                     }
+
+                                    // Owner-Only Neural Speaker Biometric Gate (Stealth Ignore for non-owners!)
+                                    val requireOwnerVoice = try {
+                                        AiraRuntime.orchestrator(this).permissions.requireOwnerVoice
+                                    } catch (_: Exception) { false }
+                                    if (requireOwnerVoice && speakerVerifier.isEnrolled && speakerVerifier.isModelReady) {
+                                        val wakeClip = wakeRing.snapshotRecent(25_600) // ~1.6s wake + tail speech
+                                        val (spkStatus, spkScore) = speakerVerifier.verifyWakeOrCommandPcm(wakeClip)
+                                        if (spkStatus == SpeakerAuthStatus.REJECTED) {
+                                            logger.w(
+                                                "AUTH",
+                                                "Stealth-ignored non-owner wake '$bestPhrase' (score=${"%.2f".format(spkScore)}, thresh=${"%.2f".format(speakerVerifier.currentThreshold)})"
+                                            )
+                                            vadGate.reset()
+                                            wakeRing.clearAndZero()
+                                            try { activeVosk.reset() } catch (_: Exception) {}
+                                            lastWakeTriggerMs = System.currentTimeMillis() - (WAKE_COOLDOWN_MS / 2)
+                                            continue
+                                        }
+                                    }
+
+                                    // Verified owner (or voice lock disabled) -> play crystalline chime & haptic!
+                                    HudSoundEffects.playWakeChime()
+                                    pulseHaptic()
 
                                     val matchedPeakRaw = vadGate.peakRawRms.toInt()
                                     val matchedPeakAgc = vadGate.peakAgcRms.toInt()
